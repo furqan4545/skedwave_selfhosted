@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "comment-dm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+
+  // One Durable Object per connected Instagram account, plus one directory of accounts.
+  // Both use SQLite storage, which is on the free plan.
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "AccountDO" },
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "DirectoryDO"] }],
+
+  // Every 5 minutes: recover interrupted sends. Once a day each account also checks
+  // its token and webhook subscription.
+  "triggers": { "crons": ["*/5 * * * *"] },
+
+  // The dashboard is a single HTML file bundled as text.
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+
+  // Settings that aren't secret. Secrets (META_APP_SECRET, META_VERIFY_TOKEN,
+  // ADMIN_PASSWORD, ENCRYPTION_KEY, optional IG_APP_SECRET) are set with
+  // `npx wrangler secret put NAME`, never here. Your Meta App ID (optional, used by
+  // the health check) is set the same way, so this file stays the same for everyone.
+  "vars": {
+    "GRAPH_VERSION": "v27.0",
+    "DM_PER_HOUR": "150",
+    "PUBLIC_REPLIES_PER_HOUR": "15",
+    "PUBLIC_REPLIES_PER_DAY": "100",
+    "OWNER_NAME": "",
+    "CONTACT_EMAIL": ""
+  },
+
+  "observability": { "enabled": true }
+}

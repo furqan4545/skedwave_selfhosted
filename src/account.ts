@@ -1,0 +1,1367 @@
+import { DurableObject } from "cloudflare:workers";
+import { seal, unseal } from "./crypto";
+import * as graph from "./graph";
+import type { GraphCreds, GraphError, GraphResult, OutMessage } from "./graph";
+import { pickRule, pickVariant } from "./match";
+import { validateRule, type FieldErrors } from "./validate";
+import { limitsFrom } from "./types";
+import type { DiscoveredAccount, Env, IngestBatch, LoginMode, Rule } from "./types";
+
+/**
+ * One Durable Object per connected Instagram account. It owns everything about that
+ * account in its own SQLite database: token, automations, the send queue, rate budgets
+ * and stats. Being single-threaded and strongly consistent, it can't double-send a DM
+ * or overrun a budget, and its alarm drains the queue exactly when sending is allowed.
+ *
+ * Multi-tenant later = more of these objects. Nothing in here is global.
+ */
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+const MAX_ITEMS_PER_RUN = 100;         // rows looked at per alarm run (sends and cheap skips)
+const SUBREQUESTS_PER_RUN = 45;        // Workers Free allows 50 outbound calls per invocation
+const CALLS_PER_ITEM = 5;              // worst case for one comment: Page route, account route, plain-text retry, public reply
+const PRIVATE_REPLY_MAX_AGE = 6.5 * DAY; // Meta allows a private reply within 7 days
+const TAP_MAX_AGE = 23 * HOUR;          // follow-ups must land inside the 24h window
+const STUCK_AFTER = 5 * MINUTE;         // a "sending" row older than this was interrupted
+const MEDIA_CACHE_MS = 10 * MINUTE;     // Graph calls share a small app budget; cache media
+const HOOKLOG_KEEP = 100;
+const QUIET_KEEP = 30;                 // webhooks that needed no answer, kept in memory while the dashboard isn't open
+const TOUCH_EVERY = MINUTE;            // "last webhook at" style timestamps are written at most this often
+const QUEUE_COUNT_CAP = 100;           // the dashboard says "100+" rather than counting a long queue on every poll
+
+/** Schema migrations, applied in order. Never edit a shipped one; append. */
+const MIGRATIONS: string[][] = [
+  [
+    `CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
+    `CREATE TABLE rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      media_id TEXT, media_permalink TEXT, media_thumb TEXT, media_caption TEXT,
+      media_alt_ids TEXT NOT NULL DEFAULT '[]',
+      match_mode TEXT NOT NULL DEFAULT 'word',
+      keywords TEXT NOT NULL DEFAULT '[]',
+      public_replies TEXT NOT NULL DEFAULT '[]',
+      flow TEXT NOT NULL DEFAULT 'direct',
+      opener_text TEXT, opener_button TEXT,
+      link_text TEXT NOT NULL, link_url TEXT NOT NULL, link_button TEXT NOT NULL,
+      track_clicks INTEGER NOT NULL DEFAULT 1,
+      once_per_user INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`,
+    // One row per matched comment. The primary key is the dedup guard against Meta's
+    // retries (up to 36h); status + next_at make it the send queue.
+    `CREATE TABLE events (
+      comment_id TEXT PRIMARY KEY,
+      rule_id INTEGER NOT NULL,
+      media_id TEXT, original_media_id TEXT, user_id TEXT NOT NULL, username TEXT, text TEXT,
+      status TEXT NOT NULL, detail TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL,
+      dm_mid TEXT, fallback INTEGER NOT NULL DEFAULT 0,
+      public_reply_id TEXT, public_status TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`,
+    // Every index costs a row written per insert, so there are only the ones queries need.
+    `CREATE INDEX events_due ON events(status, next_at)`,
+    `CREATE INDEX events_created ON events(created_at)`,
+    `CREATE INDEX events_public_reply ON events(public_reply_id) WHERE public_reply_id IS NOT NULL`,
+    // Button taps ("Send me the link"). The message id dedups Meta's retries.
+    `CREATE TABLE taps (
+      mid TEXT PRIMARY KEY,
+      rule_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+      status TEXT NOT NULL, detail TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX taps_due ON taps(status, next_at)`,
+    `CREATE INDEX taps_user ON taps(user_id, rule_id, created_at)`,
+    `CREATE INDEX taps_created ON taps(created_at)`,
+    // Who has already been sent each automation's link. Kept forever (history is pruned),
+    // so "once per person" really means once.
+    `CREATE TABLE served (rule_id INTEGER NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (rule_id, user_id)) WITHOUT ROWID`,
+    // Every call to Meta that sends something, for the hourly/daily budgets. err is the
+    // classified error kind, so pauses count only the failures that mean something.
+    `CREATE TABLE sends (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ok INTEGER NOT NULL, err TEXT, code INTEGER, subcode INTEGER, created_at INTEGER NOT NULL)`,
+    `CREATE INDEX sends_kind_time ON sends(kind, created_at)`,
+    `CREATE TABLE rule_stats (rule_id INTEGER PRIMARY KEY, matched INTEGER NOT NULL DEFAULT 0, dms INTEGER NOT NULL DEFAULT 0, links INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0)`,
+    // The last webhooks received, so setup can be checked live from the dashboard.
+    `CREATE TABLE hooklog (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, who TEXT, text TEXT, outcome TEXT)`,
+  ],
+  [
+    // A tracked link redirects to the URL that actually went out in a DM, so an edited
+    // link that hasn't been sent yet can't be read by guessing /l/ addresses.
+    `ALTER TABLE rules ADD COLUMN live_url TEXT`,
+    `UPDATE rules SET live_url = link_url WHERE id IN (SELECT rule_id FROM rule_stats WHERE dms + links > 0)`,
+  ],
+  [
+    // "Is another comment from this person still in flight?" reads only that person's rows.
+    `CREATE INDEX events_person ON events(user_id, rule_id)`,
+    // Meta refused the button for this tap: the next try sends the plain text straight away.
+    `ALTER TABLE taps ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0`,
+  ],
+];
+
+type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
+type PauseKind = "throttle" | "blocked" | "token" | "account_block" | "permission" | "manual";
+
+interface RuleRow extends Record<string, SqlStorageValue> {
+  id: number; name: string; active: number; media_id: string | null; media_permalink: string | null; media_thumb: string | null;
+  media_caption: string | null; media_alt_ids: string; match_mode: string; keywords: string; public_replies: string; flow: string;
+  opener_text: string | null; opener_button: string | null; link_text: string; link_url: string; link_button: string;
+  track_clicks: number; once_per_user: number; created_at: number; updated_at: number; live_url: string | null;
+}
+
+interface EventRow extends Record<string, SqlStorageValue> {
+  comment_id: string; rule_id: number; media_id: string | null; original_media_id: string | null; user_id: string; username: string | null; text: string | null;
+  status: string; detail: string | null; attempts: number; next_at: number; dm_mid: string | null; fallback: number;
+  public_reply_id: string | null; public_status: string | null; created_at: number; updated_at: number;
+}
+
+interface TapRow extends Record<string, SqlStorageValue> {
+  mid: string; rule_id: number; user_id: string; status: string; detail: string | null; attempts: number;
+  next_at: number; created_at: number; updated_at: number; fallback: number;
+}
+
+export interface MediaList {
+  items: { id: string; caption: string; type: string | null; thumb: string | null; permalink: string | null; timestamp: string | null; children?: string[] }[];
+  error?: string;
+}
+
+export interface Health {
+  checked_at?: number;
+  token?: "ok" | "expired" | "error";
+  token_detail?: string;
+  subscribed?: boolean;
+  subscription_detail?: string;
+  page_subscribed?: boolean | null;
+  other_apps?: string[];
+}
+
+const parseList = (v: string): string[] => {
+  try {
+    const x = JSON.parse(v);
+    return Array.isArray(x) ? x.filter((s) => typeof s === "string") : [];
+  } catch {
+    return [];
+  }
+};
+
+function toRule(r: RuleRow): Rule {
+  return {
+    ...r,
+    active: !!r.active,
+    media_alt_ids: parseList(r.media_alt_ids),
+    match_mode: r.match_mode as Rule["match_mode"],
+    keywords: parseList(r.keywords),
+    public_replies: parseList(r.public_replies),
+    flow: r.flow as Rule["flow"],
+    track_clicks: !!r.track_clicks,
+    once_per_user: !!r.once_per_user,
+  };
+}
+
+export class AccountDO extends DurableObject<Env> {
+  private sql: SqlStorage;
+  private migrated = false;
+  private rulesCache: Rule[] | null = null;
+  private credsCache: GraphCreds | null = null;
+  /** Outbound calls made in the current alarm run, to stay under the subrequest cap. */
+  private calls = 0;
+  /**
+   * DMs sent in the last hour, counted at `at` and kept up to date by logSend. Recounting
+   * on every webhook would read up to DM_PER_HOUR rows each time, which adds up fast
+   * against the daily read quota during a burst. Lost on eviction, which only means one recount.
+   */
+  private dmCount: { at: number; n: number } | null = null;
+  /** While the hourly budget is full: when its next slot frees. Nothing can be sent before then. */
+  private slotFreeAt = 0;
+  /** Until when the dashboard is open. Comments that need no answer are only logged then. */
+  private watchingUntil = 0;
+  /** Post id from a webhook (or "comment:<id>" when it named none) → the post the comment is really on. */
+  private postOf = new Map<string, string>();
+  /** Webhooks that needed no answer while the dashboard wasn't open. Memory only. */
+  private quiet: { at: number; kind: string; who: string | null; text: string; outcome: string }[] = [];
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => this.migrate());
+  }
+
+  /* ================================================================ plumbing */
+
+  private migrate() {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS _schema (version INTEGER NOT NULL)`);
+    const row = this.sql.exec<{ version: number }>(`SELECT version FROM _schema LIMIT 1`).toArray()[0];
+    let version = row?.version ?? 0;
+    if (!row) this.sql.exec(`INSERT INTO _schema (version) VALUES (0)`);
+    for (; version < MIGRATIONS.length; version++) {
+      this.ctx.storage.transactionSync(() => {
+        for (const stmt of MIGRATIONS[version]) this.sql.exec(stmt);
+        this.sql.exec(`UPDATE _schema SET version = ?`, version + 1);
+      });
+    }
+    this.migrated = true;
+  }
+
+  private ready() {
+    if (!this.migrated) this.migrate();
+  }
+
+  private kv(key: string): string | null {
+    return this.sql.exec<{ value: string }>(`SELECT value FROM kv WHERE key = ?`, key).toArray()[0]?.value ?? null;
+  }
+
+  private num(key: string): number {
+    const v = Number(this.kv(key));
+    return Number.isFinite(v) ? v : 0;
+  }
+
+  private setKv(key: string, value: string | number | null) {
+    if (value === null) this.sql.exec(`DELETE FROM kv WHERE key = ?`, key);
+    else
+      this.sql.exec(
+        `INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        key, String(value), Date.now(),
+      );
+  }
+
+  private health(): Health {
+    try {
+      return JSON.parse(this.kv("health") ?? "{}") as Health;
+    } catch {
+      return {};
+    }
+  }
+
+  private setHealth(patch: Health) {
+    this.setKv("health", JSON.stringify({ ...this.health(), ...patch }));
+  }
+
+  private async creds(): Promise<GraphCreds | null> {
+    if (this.credsCache) return this.credsCache;
+    const igId = this.kv("ig_id");
+    const token = this.kv("token");
+    if (!igId || !token) return null;
+    const pageToken = this.kv("page_token");
+    let plain: string, pagePlain: string | null;
+    try {
+      plain = await unseal(this.env.ENCRYPTION_KEY, token);
+      pagePlain = pageToken ? await unseal(this.env.ENCRYPTION_KEY, pageToken) : null;
+    } catch {
+      // Wrong ENCRYPTION_KEY or a damaged value. Stop cleanly and say so, instead of
+      // failing every alarm with nothing on the dashboard.
+      const why = "Couldn't decrypt the stored token. If ENCRYPTION_KEY changed, connect the account again.";
+      if (this.health().token !== "error") this.setHealth({ token: "error", token_detail: why });
+      if (this.kv("pause_kind") !== "token") this.pause("token", 30 * DAY, why);
+      return null;
+    }
+    this.credsCache = {
+      mode: (this.kv("mode") as LoginMode) ?? "unified",
+      igId,
+      token: plain,
+      pageId: this.kv("page_id"),
+      pageToken: pagePlain,
+      version: this.env.GRAPH_VERSION || "v27.0",
+      baseOverride: this.env.GRAPH_BASE_OVERRIDE,
+    };
+    return this.credsCache;
+  }
+
+  private rules(): Rule[] {
+    if (!this.rulesCache) this.rulesCache = this.sql.exec<RuleRow>(`SELECT * FROM rules ORDER BY id`).toArray().map(toRule);
+    return this.rulesCache;
+  }
+
+  private rule(id: number): Rule | undefined {
+    return this.rules().find((r) => r.id === id);
+  }
+
+  private bump(ruleId: number, field: StatField, by = 1) {
+    // field comes from a fixed union, never from input.
+    this.sql.exec(
+      `INSERT INTO rule_stats (rule_id, ${field}) VALUES (?, ?) ON CONFLICT(rule_id) DO UPDATE SET ${field} = ${field} + excluded.${field}`,
+      ruleId, by,
+    );
+  }
+
+  private hook(kind: string, who: string | null | undefined, text: string | null | undefined, outcome: string) {
+    const id = this.sql.exec<{ id: number }>(
+      `INSERT INTO hooklog (at, kind, who, text, outcome) VALUES (?, ?, ?, ?, ?) RETURNING id`,
+      Date.now(), kind, who ?? null, (text ?? "").slice(0, 200), outcome,
+    ).one().id;
+    // Ids only grow, so trimming by id keeps the newest rows, whatever happened before.
+    if (id % 10 === 0) this.sql.exec(`DELETE FROM hooklog WHERE id <= ?`, id - HOOKLOG_KEEP);
+  }
+
+  /**
+   * A webhook that needed no answer. Stored while the dashboard is open; otherwise kept in
+   * memory only (it costs no rows, and is lost when the account's instance restarts).
+   */
+  private note(watching: boolean, kind: string, who: string | null | undefined, text: string | null | undefined, outcome: string) {
+    if (watching) return this.hook(kind, who, text, outcome);
+    this.quiet.push({ at: Date.now(), kind, who: who ?? null, text: (text ?? "").slice(0, 200), outcome });
+    if (this.quiet.length > QUIET_KEEP) this.quiet.splice(0, this.quiet.length - QUIET_KEEP);
+  }
+
+  /** Write a "last seen" timestamp, but at most once a minute: each write counts against the daily row budget. */
+  private touch(key: string, now: number) {
+    if (now - this.num(key) > TOUCH_EVERY) this.setKv(key, now);
+  }
+
+  private countSends(kind: "dm" | "public", since: number): number {
+    return this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM sends WHERE kind = ? AND created_at > ?`, kind, since).one().n;
+  }
+
+  /**
+   * Record a call to Meta that sends something. `err` overrides the stored error kind:
+   * a Page-route refusal that is followed by the account route is stored as "route", so
+   * it never counts towards the permission pause.
+   */
+  private logSend(kind: "dm" | "public", r: GraphResult<unknown>, err?: string) {
+    // A call that certainly never left the Worker doesn't use Meta's budget. A timeout
+    // does: Meta may well have done it.
+    if (!r.ok && r.error.local) return;
+    this.sql.exec(
+      `INSERT INTO sends (kind, ok, err, code, subcode, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      kind, r.ok ? 1 : 0, r.ok ? null : err ?? r.error.kind, r.ok ? null : r.error.code, r.ok ? null : r.error.subcode, Date.now(),
+    );
+    if (kind === "dm") {
+      if (this.dmCount) this.dmCount.n++;
+      this.slotFreeAt = 0;
+    }
+  }
+
+  private wasServed(ruleId: number, userId: string): boolean {
+    return this.sql.exec(`SELECT 1 FROM served WHERE rule_id = ? AND user_id = ?`, ruleId, userId).toArray().length > 0;
+  }
+
+  /** DMs sent in the last hour. Recounted at most once a minute unless `fresh`; between recounts it can only be too high, never too low. */
+  private dmUsed(now: number, fresh = false): number {
+    if (fresh || !this.dmCount || now - this.dmCount.at > MINUTE) this.dmCount = { at: now, n: this.countSends("dm", now - HOUR) };
+    return this.dmCount.n;
+  }
+
+  /** When the hourly DM budget next has room: now, or when enough of the last hour's sends age out. */
+  private budgetFreeAt(now: number): number {
+    if (this.slotFreeAt > now) return this.slotFreeAt;
+    const limit = limitsFrom(this.env).dmPerHour;
+    if (this.dmUsed(now) < limit) return now;
+    // The cached count may include sends that have since aged out: check for real.
+    const used = this.dmUsed(now, true);
+    if (used < limit) return now;
+    const row = this.sql.exec<{ created_at: number }>(
+      `SELECT created_at FROM sends WHERE kind = 'dm' AND created_at > ? ORDER BY created_at LIMIT 1 OFFSET ?`,
+      now - HOUR, used - limit,
+    ).toArray()[0];
+    // Nothing can be sent before then, so the answer holds until it passes.
+    this.slotFreeAt = (row?.created_at ?? now) + HOUR + 1000;
+    return this.slotFreeAt;
+  }
+
+  private dmRoom(now: number): boolean {
+    return this.budgetFreeAt(now) <= now;
+  }
+
+  /** The earliest moment a DM may go out: after any pause, and once the hourly budget has room. */
+  private earliestSend(now: number): number {
+    return Math.max(now, this.pausedUntil(), this.budgetFreeAt(now));
+  }
+
+  /**
+   * Make sure an alarm runs when the next send is allowed. Never pulls an alarm earlier
+   * than that: during a pause or with the budget used up, new comments just wait in
+   * line instead of waking the object for nothing.
+   */
+  private async wake(now: number) {
+    const current = await this.ctx.storage.getAlarm();
+    if (current !== null && current <= now) return;
+    const at = this.earliestSend(now);
+    if (current === null || at < current) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** After a pause ends early, jobs held back by it are due now, not when it would have ended. */
+  private async release(now: number) {
+    this.sql.exec(`UPDATE events SET next_at = ? WHERE status = 'queued' AND next_at > ?`, now, now);
+    this.sql.exec(`UPDATE taps SET next_at = ? WHERE status = 'queued' AND next_at > ?`, now, now);
+    await this.wake(now);
+  }
+
+  /* ============================================================== connecting */
+
+  /** Store (or replace) this account's credentials, then turn its webhooks on. */
+  async connectAccount(acc: DiscoveredAccount, publicUrl: string) {
+    this.ready();
+    const now = Date.now();
+    this.setKv("ig_id", acc.igId);
+    this.setKv("username", acc.username);
+    this.setKv("name", acc.name);
+    this.setKv("picture", acc.picture);
+    this.setKv("mode", acc.mode);
+    this.setKv("token", await seal(this.env.ENCRYPTION_KEY, acc.token));
+    this.setKv("page_id", acc.pageId);
+    this.setKv("page_token", acc.pageToken ? await seal(this.env.ENCRYPTION_KEY, acc.pageToken) : null);
+    this.setKv("public_url", publicUrl.replace(/\/$/, ""));
+    if (!this.kv("connected_at")) this.setKv("connected_at", now);
+    // A new token may be routed differently from the old one: find out again.
+    this.setKv("dm_route", null);
+    if (acc.mode === "instagram") {
+      // A pasted token's real expiry is unknown until its first refresh, which Meta allows
+      // once it is a day old. The daily check refreshes it then and stores the answer.
+      this.setKv("token_refreshed_at", now);
+      this.setKv("token_expires_at", null);
+    }
+    this.credsCache = null;
+    // Discovery just used this token successfully, so it works.
+    this.setHealth({ token: "ok", token_detail: undefined, checked_at: now });
+    const sub = await this.resubscribe();
+    // A new token clears a pause caused by the old one.
+    if (this.kv("pause_kind") === "token" || this.kv("pause_kind") === "permission") await this.liftPause(Date.now());
+    return sub;
+  }
+
+  async resubscribe() {
+    this.ready();
+    const c = await this.creds();
+    if (!c) return { ok: false, detail: "Not connected" };
+    const r = await graph.subscribe(c);
+    this.setHealth({
+      subscribed: r.account.ok,
+      subscription_detail: r.account.ok ? undefined : r.account.error.message,
+      page_subscribed: r.page ? r.page.ok : null,
+    });
+    return { ok: r.account.ok, detail: r.account.ok ? null : r.account.error.message, page: r.page ? r.page.ok : null };
+  }
+
+  /** Turn webhooks off at Meta while the token is still here, then forget everything. */
+  async disconnect(): Promise<{ ok: true; unsubscribed: boolean; detail: string | null }> {
+    this.ready();
+    let detail: string | null = null;
+    const c = await this.creds();
+    if (c) {
+      const r = await graph.unsubscribe(c);
+      if (!r.account.ok) detail = r.account.error.message;
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    this.migrated = false;
+    this.rulesCache = null;
+    this.credsCache = null;
+    this.dmCount = null;
+    this.slotFreeAt = 0;
+    this.postOf.clear();
+    this.quiet = [];
+    return { ok: true, unsubscribed: !!c && !detail, detail };
+  }
+
+  async setPublicUrl(url: string) {
+    this.ready();
+    if (this.kv("public_url") !== url) this.setKv("public_url", url.replace(/\/$/, ""));
+  }
+
+  /* ================================================================== ingest */
+
+  /** Take in one webhook's worth of comments and taps. Fast and durable: sending happens in alarm(). */
+  async ingest(batch: IngestBatch) {
+    this.ready();
+    const igId = this.kv("ig_id");
+    if (!igId) return { queued: 0, ignored: true };
+    const now = Date.now();
+    const own = (this.kv("username") ?? "").toLowerCase();
+    const rules = this.rules();
+    let queued = 0;
+    // Set when a comment that may match couldn't be checked with Meta: the webhook then
+    // fails, so Meta sends it again. Comments already stored are deduped by their id.
+    let retry = false;
+    // Comments that need no answer are stored in the log only while someone is watching
+    // the dashboard: each log row costs two rows written (insert, then trim).
+    const watching = now < this.watchingUntil;
+    // Meta waits for this webhook's answer, so only a few quick post lookups per webhook.
+    const lookups = { left: 3 };
+
+    this.touch("last_webhook_at", now);
+    if (batch.comments.length) this.touch("last_comment_at", now);
+    if (batch.taps.length) this.touch("last_tap_at", now);
+
+    for (const c of batch.comments) {
+      // Our own public replies come back as comment webhooks. Never answer ourselves.
+      const ownReply = this.sql.exec(`SELECT 1 FROM events WHERE public_reply_id = ? LIMIT 1`, c.commentId).toArray().length > 0;
+      if (c.fromId === igId || c.selfScopedId || (own && c.fromUsername?.toLowerCase() === own) || ownReply) {
+        this.note(watching, "comment", c.fromUsername, c.text, "Your own comment. Ignored.");
+        continue;
+      }
+      let rule = pickRule(rules, [c.mediaId, c.originalMediaId], c.text);
+      // No match, or only an any-post automation: a pinned one wins if the comment is really
+      // on its post (a carousel slide we don't know, or a webhook that names no post).
+      if (!rule || !rule.media_id) {
+        const found = await this.findPost(c, rules, lookups);
+        if (found === "stored") continue; // Meta redelivered a comment we already have
+        if (found === "unchecked" && !rule) {
+          retry = true;
+          this.note(watching, "comment", c.fromUsername, c.text, "Couldn't check with Meta which post this is on. Meta will send it again.");
+          continue;
+        }
+        if (typeof found === "object") rule = pickRule(rules, [found.post, c.mediaId, c.originalMediaId], c.text) ?? rule;
+      }
+      if (!rule) {
+        const elsewhere = pickRule(anyPost(rules), undefined, c.text);
+        this.note(watching, "comment", c.fromUsername, c.text, elsewhere ? `Keyword matches “${elsewhere.name}”, but on a different post.` : "No keyword matched.");
+        continue;
+      }
+      // Already sent: store it as skipped straight away. Anything else is decided at send
+      // time, when earlier comments from the same person have been sent or have failed.
+      const served = rule.once_per_user && this.wasServed(rule.id, c.fromId);
+      const inserted =
+        this.sql.exec(
+          `INSERT INTO events (comment_id, rule_id, media_id, original_media_id, user_id, username, text, status, detail, next_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(comment_id) DO NOTHING`,
+          c.commentId, rule.id, c.mediaId ?? null, c.originalMediaId ?? null, c.fromId, c.fromUsername ?? null, c.text.slice(0, 500),
+          served ? "skipped" : "queued", served ? "Already sent this person this link." : null, now, now, now,
+        ).rowsWritten > 0;
+      if (!inserted) continue; // Meta redelivered a comment we already have
+      this.bump(rule.id, "matched");
+      if (served) {
+        this.hook("comment", c.fromUsername, c.text, `Matched “${rule.name}”, already sent before.`);
+        continue;
+      }
+      queued++;
+      this.hook("comment", c.fromUsername, c.text, `Matched “${rule.name}”. DM queued.`);
+    }
+
+    const pageId = this.kv("page_id");
+    for (const t of batch.taps) {
+      if (t.senderId === igId || (pageId && t.senderId === pageId)) continue; // our own messages echoed back
+      const m = /^open:(\d+)$/.exec(t.payload);
+      const rule = m ? this.rule(Number(m[1])) : undefined;
+      if (!rule || !rule.active) {
+        this.note(watching, "tap", t.senderId, t.title ?? t.payload, !m ? "Not one of our buttons." : rule ? `Tap on “${rule.name}”, which is turned off.` : "Tap on a deleted automation.");
+        continue;
+      }
+      const recent = this.sql.exec(
+        `SELECT 1 FROM taps WHERE user_id = ? AND rule_id = ? AND created_at > ? AND status IN ('queued','sending','sent') LIMIT 1`,
+        t.senderId, rule.id, now - 10 * MINUTE,
+      ).toArray().length > 0;
+      const inserted =
+        this.sql.exec(
+          `INSERT INTO taps (mid, rule_id, user_id, status, next_at, created_at, updated_at) VALUES (?, ?, ?, 'queued', ?, ?, ?) ON CONFLICT(mid) DO NOTHING`,
+          t.mid, rule.id, t.senderId, now, now, now,
+        ).rowsWritten > 0;
+      if (!inserted) continue;
+      if (recent) {
+        this.finish("taps", t.mid, "skipped", "Tapped again within 10 minutes.");
+        this.note(watching, "tap", t.senderId, t.title ?? "Button tap", `Tapped “${rule.name}” again within 10 minutes. Skipped.`);
+        continue;
+      }
+      queued++;
+      this.hook("tap", t.senderId, t.title ?? "Button tap", `Tapped “${rule.name}”. Link queued.`);
+    }
+
+    if (queued) await this.wake(now);
+    return { queued, retry };
+  }
+
+  /**
+   * Ask Meta which post a comment is on, when its webhook names no post we know (or none)
+   * and an automation pinned to a post would otherwise match its keyword. Covers carousel
+   * comments that carry a slide id we haven't seen. Each unknown post id is looked up once,
+   * and at most `lookups.left` times per webhook.
+   * "none": no lookup needed or the post isn't ours. "unchecked": Meta couldn't be asked
+   * now. "stored": a comment we already have, so no lookup is spent on a redelivery.
+   */
+  private async findPost(
+    c: IngestBatch["comments"][number], rules: Rule[], lookups: { left: number },
+  ): Promise<{ post: string } | "none" | "unchecked" | "stored"> {
+    const pinned = rules.filter((r) => r.active && r.media_id);
+    if (!pinned.length) return "none";
+    const known = new Set(pinned.flatMap((r) => [r.media_id!, ...r.media_alt_ids]));
+    if (c.mediaId && known.has(c.mediaId)) return "none"; // a post we know: it just didn't match
+    const key = c.mediaId ?? `comment:${c.commentId}`;
+    const cached = this.postOf.get(key);
+    if (cached) return { post: cached };
+    // Would a pinned automation match this text if the post were right?
+    if (!pickRule(anyPost(pinned), undefined, c.text)) return "none";
+    if (this.sql.exec(`SELECT 1 FROM events WHERE comment_id = ?`, c.commentId).toArray().length) return "stored";
+    if (lookups.left <= 0) return "unchecked";
+    lookups.left--;
+    const creds = await this.creds();
+    if (!creds) return "none";
+    const r = await graph.commentMedia(creds, c.commentId);
+    // Only a timeout, a 5xx or a throttle is worth Meta sending the comment again.
+    if (!r.ok) return r.error.kind === "unknown" || r.error.kind === "throttle" ? "unchecked" : "none";
+    const post = r.data.media?.id;
+    if (!post) return "none";
+    if (this.postOf.size >= 500) this.postOf.clear();
+    this.postOf.set(key, post);
+    return { post };
+  }
+
+  /* =================================================================== send */
+
+  private finish(table: "events" | "taps", id: string, status: "sent" | "skipped" | "failed" | "queued", detail: string | null, nextAt?: number) {
+    const key = table === "events" ? "comment_id" : "mid";
+    this.sql.exec(
+      `UPDATE ${table} SET status = ?, detail = ?, next_at = COALESCE(?, next_at), updated_at = ? WHERE ${key} = ?`,
+      status, detail, nextAt ?? null, Date.now(), id,
+    );
+  }
+
+  private pausedUntil(): number {
+    return this.num("paused_until");
+  }
+
+  private pause(kind: PauseKind, ms: number, reason: string) {
+    const until = Date.now() + ms;
+    if (until > this.pausedUntil()) {
+      this.setKv("paused_until", until);
+      this.setKv("pause_kind", kind);
+      this.setKv("pause_reason", reason);
+    }
+    // A restriction is remembered on its own, so a longer token pause on top of it can't
+    // hide it: reconnecting then still waits for the restriction to end.
+    if (kind === "blocked" && until > this.num("blocked_until")) {
+      this.setKv("blocked_until", until);
+      this.setKv("blocked_reason", reason);
+    }
+    console.warn("paused", kind, reason);
+  }
+
+  private clearPause() {
+    this.setKv("paused_until", null);
+    this.setKv("pause_kind", null);
+    this.setKv("pause_reason", null);
+  }
+
+  /** End a token or permission pause. A restriction that is still running stays in force. */
+  private async liftPause(now: number) {
+    this.clearPause();
+    const blocked = this.num("blocked_until");
+    if (blocked > now) {
+      this.setKv("paused_until", blocked);
+      this.setKv("pause_kind", "blocked");
+      this.setKv("pause_reason", this.kv("blocked_reason") ?? "Meta restricted this account's messaging. Paused to protect the account.");
+      return;
+    }
+    await this.release(now);
+  }
+
+  /** Meta told us to slow down: back off 15 min, doubling up to 4 h, reset by the next success. */
+  private throttleBackoff(): number {
+    const next = Math.min(Math.max(this.num("backoff_ms") * 2, 15 * MINUTE), 4 * HOUR);
+    this.setKv("backoff_ms", next);
+    return next;
+  }
+
+  private linkFor(rule: Rule): string {
+    const base = this.kv("public_url");
+    return rule.track_clicks && base ? `${base}/l/${this.kv("ig_id")}/${rule.id}` : rule.link_url;
+  }
+
+  private linkMessage(rule: Rule): { primary: OutMessage; fallback: OutMessage } {
+    const url = this.linkFor(rule);
+    // {link} in the message shows the link in the text too: buttons don't show on instagram.com.
+    const text = withLink(rule.link_text, url);
+    // Instagram counts the 1000-character limit in UTF-8 bytes. Shorten the text, never the link.
+    const fallback = rule.link_text.includes(LINK_TOKEN) && utf8Length(text) <= 1000
+      ? text
+      : `${truncateUtf8(withLink(rule.link_text, "").trim(), 1000 - utf8Length(`\n\n${url}`))}\n\n${url}`;
+    return {
+      primary: graph.buttonMessage(text, [{ type: "web_url", url, title: rule.link_button }]),
+      fallback: { text: fallback },
+    };
+  }
+
+  private firstMessage(rule: Rule): { primary: OutMessage; fallback: OutMessage } {
+    if (rule.flow !== "opener") return this.linkMessage(rule);
+    return {
+      primary: graph.buttonMessage(rule.opener_text || rule.link_text, [
+        { type: "postback", title: rule.opener_button || "Send me the link", payload: `open:${rule.id}` },
+      ]),
+      // Without buttons there is nothing to tap, so the fallback just sends the link.
+      fallback: this.linkMessage(rule).fallback,
+    };
+  }
+
+  private dmRoute(c: GraphCreds): graph.DmRoute {
+    return this.kv("dm_route") === "ig" || !graph.canUsePage(c) ? "ig" : "page";
+  }
+
+  /**
+   * One DM. With a linked Page it goes through the Page first. If Meta refuses that route
+   * for permissions, the account's own route is tried once, and whichever works is kept.
+   * When the account route was tried, its answer is the one that counts: the Page's
+   * refusal only said that route is closed.
+   */
+  private async send(c: GraphCreds, to: graph.Recipient, message: OutMessage) {
+    const route = this.dmRoute(c);
+    this.calls++;
+    const r = await graph.sendMessage(c, to, message, route);
+    const tryAccount = !r.ok && route === "page" && (r.error.kind === "permission" || r.error.kind === "token");
+    this.logSend("dm", r, tryAccount ? "route" : undefined);
+    if (r.ok || !tryAccount) return r;
+    this.calls++;
+    const alt = await graph.sendMessage(c, to, message, "ig");
+    this.logSend("dm", alt);
+    if (alt.ok) {
+      this.setKv("dm_route", "ig");
+      return alt;
+    }
+    // An unclear answer stays unclear, so it is retried, and "once per person" waits for it.
+    if (alt.error.kind === "unknown") return alt;
+    return { ok: false as const, error: { ...alt.error, message: `${alt.error.message} (The Page route was refused too: ${r.error.message})`.slice(0, 400) } };
+  }
+
+  /**
+   * Send, and if Meta rejects the button template specifically, send the plain-text version.
+   * `plainOnly`: Meta already refused this item's button, so go straight to the plain text.
+   * `buttonRefused` tells the caller to remember that when the plain text has to wait.
+   */
+  private async sendWithFallback(c: GraphCreds, to: graph.Recipient, m: { primary: OutMessage; fallback: OutMessage }, plainOnly = false) {
+    if (plainOnly) return { r: await this.send(c, to, m.fallback), usedFallback: true, buttonRefused: false };
+    let r = await this.send(c, to, m.primary);
+    if (r.ok || r.error.kind !== "template") return { r, usedFallback: false, buttonRefused: false };
+    // The refused button used a slot. Only send the plain text if the hour has room for it.
+    if (!this.dmRoom(Date.now())) {
+      return {
+        r: { ok: false as const, error: { ...r.error, kind: "unknown" as const, local: true, message: "Waiting for room in the hourly limit to send it as plain text." } },
+        usedFallback: false,
+        buttonRefused: true,
+      };
+    }
+    r = await this.send(c, to, m.fallback);
+    return { r, usedFallback: true, buttonRefused: false };
+  }
+
+  /**
+   * What to do when Meta says no. Returns "stop" when the whole account should stop
+   * sending for now (the job goes back in the queue), "next" otherwise.
+   */
+  private onFailure(table: "events" | "taps", id: string, attempts: number, ruleId: number, e: GraphError, maxUnknown: number): "stop" | "next" {
+    const key = table === "events" ? "comment_id" : "mid";
+    const requeue = (at: number, why: string) =>
+      this.sql.exec(
+        `UPDATE ${table} SET status = 'queued', attempts = MAX(attempts - 1, 0), next_at = ?, detail = ?, updated_at = ? WHERE ${key} = ?`,
+        at, why, Date.now(), id,
+      );
+    const fail = (why: string) => {
+      this.finish(table, id, "failed", why);
+      this.bump(ruleId, "failed");
+    };
+    const now = Date.now();
+    const code = `${e.code ?? e.status}${e.subcode ? `/${e.subcode}` : ""}`;
+
+    // Never sent (subrequest cap, or no room for the plain-text retry): put it back as it was and end this run.
+    if (e.local) {
+      requeue(now, `Waiting: ${e.message}`);
+      return "stop";
+    }
+
+    switch (e.kind) {
+      case "throttle": {
+        this.pause("throttle", this.throttleBackoff(), `Meta asked to slow down (code ${code}). Sending resumes automatically.`);
+        requeue(this.pausedUntil(), "Waiting: Meta asked to slow down.");
+        return "stop";
+      }
+      case "blocked":
+        this.pause("blocked", DAY, `Meta restricted this account's messaging (code ${code}). Paused 24 h to protect the account. Check the Instagram app and Meta Business Suite for warnings.`);
+        requeue(this.pausedUntil(), "Waiting: Meta restricted the account.");
+        return "stop";
+      case "token":
+        this.pause("token", 30 * DAY, "The access token stopped working. Connect the account again with a new token.");
+        requeue(now, "Waiting: the token needs replacing.");
+        return "stop";
+      case "recipient":
+        // About this one person (they limit who can message them, or aren't reachable now). Never pauses the account.
+        fail("Instagram says this person can't get your message right now.");
+        return "next";
+      case "thread": {
+        fail("Instagram won't let you message this person.");
+        // Several refusals from different people in a few minutes means the account itself is limited.
+        const refusals = this.sql.exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'dm' AND err = 'thread' AND created_at > ?`,
+          now - 10 * MINUTE,
+        ).one().n;
+        if (refusals >= 3) {
+          this.pause("account_block", 30 * MINUTE, "Instagram is refusing new conversations from this account. Paused 30 min.");
+          return "stop";
+        }
+        return "next";
+      }
+      case "window":
+        fail("Too late: Meta only allows a reply within 7 days of the comment.");
+        return "next";
+      case "permission": {
+        fail(`Meta refused for missing permission (code ${code}): ${e.message}`);
+        // Only real permission refusals count: not late replies or unreachable people, which share code 10.
+        const denied = this.sql.exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'dm' AND err = 'permission' AND created_at > ?`,
+          now - 10 * MINUTE,
+        ).one().n;
+        if (denied >= 3) {
+          this.pause("permission", HOUR, `Meta keeps refusing for permissions (code ${code}). In Instagram turn on Settings › Messages › Connected tools › Allow access to messages, and check the token's permissions.`);
+          return "stop";
+        }
+        return "next";
+      }
+      case "unknown":
+        if (attempts >= maxUnknown) {
+          fail(`No clear answer from Meta after ${attempts} tries: ${e.message}`);
+        } else {
+          const wait = [MINUTE, 5 * MINUTE, 15 * MINUTE][attempts - 1] ?? 15 * MINUTE;
+          this.sql.exec(`UPDATE ${table} SET status = 'queued', next_at = ?, detail = ?, updated_at = ? WHERE ${key} = ?`, now + wait, `Retrying: ${e.message}`, now, id);
+        }
+        return "next";
+      default:
+        fail(`Meta refused (code ${code}): ${e.message}`);
+        return "next";
+    }
+  }
+
+  /** `publicStatus` is written in the same update, so a skipped public reply costs no extra row. */
+  private markSent(ev: EventRow, rule: Rule, mid: string | null, usedFallback: boolean, detail: string | null, publicStatus: string | null = null) {
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE events SET status = 'sent', detail = ?, dm_mid = ?, fallback = ?, public_status = COALESCE(?, public_status), updated_at = ? WHERE comment_id = ?`,
+      detail, mid, usedFallback ? 1 : 0, publicStatus, now, ev.comment_id,
+    );
+    this.sql.exec(`INSERT INTO served (rule_id, user_id, at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, rule.id, ev.user_id, now);
+    this.bump(rule.id, "dms");
+    if (rule.flow === "direct" || usedFallback) this.linkWentOut(rule);
+  }
+
+  /** The link reached someone: count it, and let tracked links redirect to this URL. */
+  private linkWentOut(rule: Rule) {
+    this.bump(rule.id, "links");
+    this.sql.exec(`UPDATE rules SET live_url = ? WHERE id = ? AND live_url IS NOT ?`, rule.link_url, rule.id, rule.link_url);
+  }
+
+  private async deliverComment(ev: EventRow, c: GraphCreds): Promise<"stop" | "next"> {
+    const rule = this.rule(ev.rule_id);
+    if (!rule || !rule.active) {
+      this.finish("events", ev.comment_id, "skipped", rule ? "Automation was turned off." : "Automation was deleted.");
+      return "next";
+    }
+    const now = Date.now();
+    if (ev.created_at < now - PRIVATE_REPLY_MAX_AGE) {
+      this.finish("events", ev.comment_id, "failed", "Expired: Meta only allows a reply within 7 days.");
+      return "next";
+    }
+    // "Once per person" is decided here, one comment at a time, so a second comment that
+    // arrived before the first DM went out is caught, and a failed first one doesn't block it.
+    if (rule.once_per_user) {
+      if (this.wasServed(rule.id, ev.user_id)) {
+        this.finish("events", ev.comment_id, "skipped", "Already sent this person this link.");
+        return "next";
+      }
+      // Another comment from the same person whose DM may already have gone out: one being
+      // sent right now, or one waiting to retry after an unclear answer (a timeout or a
+      // 5xx, which Meta may well have delivered). Wait until it settles one way or the
+      // other. A comment never tried always waits. Of two that both had unclear answers,
+      // only the later one waits, so they can't block each other. Uses events_person.
+      const inFlight = this.sql.exec(
+        `SELECT 1 FROM events WHERE user_id = ? AND rule_id = ? AND comment_id != ?
+           AND (status = 'sending' OR (status = 'queued' AND attempts > 0 AND (? = 0 OR created_at < ? OR (created_at = ? AND comment_id < ?))))
+         LIMIT 1`,
+        ev.user_id, rule.id, ev.comment_id, ev.attempts, ev.created_at, ev.created_at, ev.comment_id,
+      ).toArray().length > 0;
+      if (inFlight) {
+        this.sql.exec(`UPDATE events SET next_at = ?, updated_at = ? WHERE comment_id = ?`, now + STUCK_AFTER, now, ev.comment_id);
+        return "next";
+      }
+    }
+    // Claim before the network call: if two runs ever overlap, only one sends.
+    const claimed = this.sql.exec(
+      `UPDATE events SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE comment_id = ? AND status = 'queued'`,
+      now, ev.comment_id,
+    ).rowsWritten > 0;
+    if (!claimed) return "next";
+
+    // A private reply is limited by Meta to one per comment, so retrying an unclear
+    // outcome can't produce a second DM: Meta rejects the duplicate. On a queued comment,
+    // attempts > 0 means an earlier try had an unclear answer: requeues for a pause or
+    // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
+    const unclearBefore = ev.attempts > 0;
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), ev.fallback === 1);
+    if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
+    if (!r.ok) {
+      if (unclearBefore && r.error.kind === "permanent") {
+        // The earlier try got no answer and now Meta refuses a reply to this comment: the
+        // earlier one most likely went through.
+        this.markSent(ev, rule, null, false, "Probably sent: the first try got no answer, and Meta now refuses a second reply to this comment.");
+        return "next";
+      }
+      return this.onFailure("events", ev.comment_id, ev.attempts + 1, rule.id, r.error, 3);
+    }
+    const plan = this.publicPlan(rule, Date.now());
+    this.markSent(ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null, plan && "skip" in plan ? plan.skip : null);
+    this.setKv("backoff_ms", null);
+    return plan && "text" in plan ? this.publicReply(ev, plan.text, c) : "next";
+  }
+
+  private async deliverTap(tap: TapRow, c: GraphCreds): Promise<"stop" | "next"> {
+    const rule = this.rule(tap.rule_id);
+    // A turned-off automation sends nothing, so its link can be changed before it goes out.
+    if (!rule || !rule.active) {
+      this.finish("taps", tap.mid, "skipped", rule ? "Automation was turned off." : "Automation was deleted.");
+      return "next";
+    }
+    const now = Date.now();
+    if (tap.created_at < now - TAP_MAX_AGE) {
+      this.finish("taps", tap.mid, "failed", "Expired: the 24-hour reply window closed.");
+      return "next";
+    }
+    const claimed = this.sql.exec(
+      `UPDATE taps SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE mid = ? AND status = 'queued'`,
+      now, tap.mid,
+    ).rowsWritten > 0;
+    if (!claimed) return "next";
+
+    // A normal message can be duplicated by a retry, so only one retry here.
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule), tap.fallback === 1);
+    if (buttonRefused) this.sql.exec(`UPDATE taps SET fallback = 1 WHERE mid = ?`, tap.mid);
+    if (!r.ok) return this.onFailure("taps", tap.mid, tap.attempts + 1, rule.id, r.error, 2);
+    this.finish("taps", tap.mid, "sent", usedFallback ? "Sent as plain text (Meta refused the button)." : null);
+    this.linkWentOut(rule);
+    this.setKv("backoff_ms", null);
+    return "next";
+  }
+
+  /** Whether to post a public reply now: the text to post, why not, or null when the automation has none. */
+  private publicPlan(rule: Rule, now: number): { text: string } | { skip: string } | null {
+    const text = pickVariant(rule.public_replies);
+    if (!text) return null;
+    if (this.num("public_paused_until") > now) return { skip: "skipped: replies paused" };
+    const limits = limitsFrom(this.env);
+    if (this.countSends("public", now - HOUR) >= limits.publicPerHour || this.countSends("public", now - DAY) >= limits.publicPerDay) {
+      return { skip: "skipped: reply limit reached" };
+    }
+    return { text };
+  }
+
+  /**
+   * The public "check your DMs" reply. Best effort and capped; never retried. Returns
+   * "stop" when Meta restricts the account, so the run ends at once.
+   */
+  private async publicReply(ev: EventRow, text: string, c: GraphCreds): Promise<"stop" | "next"> {
+    const now = Date.now();
+    const set = (status: string, id: string | null = null) =>
+      this.sql.exec(`UPDATE events SET public_status = ?, public_reply_id = COALESCE(?, public_reply_id) WHERE comment_id = ?`, status, id, ev.comment_id);
+    this.calls++;
+    const r = await graph.replyToComment(c, ev.comment_id, text);
+    this.logSend("public", r);
+    if (r.ok) {
+      set("sent", r.data.id ?? null);
+      return "next";
+    }
+    set(`failed: ${r.error.message}`);
+    if (r.error.kind === "throttle") this.setKv("public_paused_until", now + HOUR);
+    if (r.error.kind === "blocked") {
+      this.setKv("public_paused_until", now + DAY);
+      this.pause("blocked", DAY, "Meta restricted a public reply as possible spam. Paused 24 h to protect the account.");
+      return "stop";
+    }
+    return "next";
+  }
+
+  /** Drain the queue: as many DMs as the hourly budget allows, taps before comments, in due order. */
+  async alarm() {
+    this.ready();
+    const c = await this.creds();
+    if (!c) return;
+    const now = Date.now();
+    const paused = this.pausedUntil();
+    if (paused > now) return this.scheduleNext();
+    if (paused) this.clearPause();
+
+    this.calls = 0;
+    for (let i = 0; i < MAX_ITEMS_PER_RUN && this.calls + CALLS_PER_ITEM <= SUBREQUESTS_PER_RUN && this.dmRoom(Date.now()); i++) {
+      const t = Date.now();
+      // Each pick reads one row from the (status, next_at) index.
+      const tap = this.sql.exec<TapRow>(`SELECT * FROM taps WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      const ev = tap ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      if (!tap && !ev) break;
+      const outcome = tap ? await this.deliverTap(tap, c) : await this.deliverComment(ev!, c);
+      // A pause set anywhere (here, or by a health check meanwhile) ends the run at once.
+      if (outcome === "stop" || this.pausedUntil() > Date.now()) break;
+    }
+    await this.scheduleNext();
+  }
+
+  /** Set the next alarm for the earliest moment there is something to send and budget to send it. */
+  private async scheduleNext() {
+    const now = Date.now();
+    const due = this.sql.exec<{ t: number | null }>(
+      `SELECT MIN(t) AS t FROM (SELECT MIN(next_at) AS t FROM events WHERE status = 'queued' UNION ALL SELECT MIN(next_at) FROM taps WHERE status = 'queued')`,
+    ).one().t;
+    if (due === null) return;
+    await this.ctx.storage.setAlarm(Math.max(due, now + 1000, this.earliestSend(now)));
+  }
+
+  /* ============================================================= maintenance */
+
+  /** Called by the cron every few minutes. */
+  async tick() {
+    this.ready();
+    if (!this.kv("ig_id")) return;
+    const now = Date.now();
+    // Rows left in "sending" were interrupted mid-call: the outcome is unknown. Put them back.
+    for (const table of ["events", "taps"] as const) {
+      this.sql.exec(
+        `UPDATE ${table} SET status = 'queued', next_at = ?, detail = 'Retrying: the last try was interrupted.', updated_at = ? WHERE status = 'sending' AND updated_at < ?`,
+        now, now, now - STUCK_AFTER,
+      );
+    }
+    const waiting = this.sql.exec(`SELECT 1 FROM events WHERE status = 'queued' UNION ALL SELECT 1 FROM taps WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
+    if (waiting) await this.wake(now);
+
+    if (now - this.num("last_daily_at") > 23.5 * HOUR) {
+      this.setKv("last_daily_at", now);
+      await this.checkHealth();
+      this.prune(now);
+    }
+  }
+
+  /** Is the token alive and is this app still subscribed? Fixes what it can. */
+  async checkHealth() {
+    this.ready();
+    const c = await this.creds();
+    if (!c) return this.health();
+    const now = Date.now();
+    const patch: Health = { checked_at: now };
+
+    const me = await graph.getProfile(c);
+    if (me.ok) {
+      patch.token = "ok";
+      patch.token_detail = undefined;
+      if (this.kv("pause_kind") === "token") await this.liftPause(now);
+    } else {
+      patch.token = me.error.kind === "token" ? "expired" : "error";
+      patch.token_detail = me.error.message;
+      if (me.error.kind === "token") this.pause("token", 30 * DAY, "The access token stopped working. Connect the account again with a new token.");
+    }
+
+    const subs = await graph.subscribedApps(c);
+    if (subs.ok) {
+      const apps = subs.data.data ?? [];
+      const appId = this.env.META_APP_ID;
+      const hasComments = (a: { subscribed_fields?: string[] }) => (a.subscribed_fields ?? []).includes("comments");
+      const ours = appId ? apps.find((a) => a.id === appId) : apps.find(hasComments);
+      patch.subscribed = !!ours && hasComments(ours);
+      patch.other_apps = appId ? apps.filter((a) => a.id !== appId && hasComments(a)).map((a) => a.name ?? a.id ?? "another app") : [];
+      if (!patch.subscribed) {
+        const r = await graph.subscribe(c);
+        patch.subscribed = r.account.ok;
+        patch.subscription_detail = r.account.ok ? undefined : r.account.error.message;
+      }
+    } else {
+      patch.subscription_detail = subs.error.message;
+    }
+
+    // Instagram Login tokens die after 60 days unless refreshed (allowed once they are 24 h old).
+    // An unknown expiry (a freshly pasted token) is found out by the first refresh.
+    const expires = this.num("token_expires_at");
+    if (c.mode === "instagram" && (!expires || expires - now < 30 * DAY) && now - this.num("token_refreshed_at") > 25 * HOUR) {
+      const r = await graph.refreshInstagramToken(c);
+      if (r.ok) {
+        this.setKv("token", await seal(this.env.ENCRYPTION_KEY, r.token));
+        this.setKv("token_expires_at", r.expiresAt);
+        this.setKv("token_refreshed_at", now);
+        this.credsCache = null;
+      } else {
+        patch.token_detail = `Token refresh failed: ${r.error.message}`;
+      }
+    }
+    this.setHealth(patch);
+    return this.health();
+  }
+
+  private prune(now: number) {
+    // Sends expire lazily when they come up; this catches what a long pause left behind.
+    this.sql.exec(
+      `UPDATE events SET status = 'failed', detail = 'Expired: Meta only allows a reply within 7 days.', updated_at = ? WHERE status = 'queued' AND created_at < ?`,
+      now, now - PRIVATE_REPLY_MAX_AGE,
+    );
+    this.sql.exec(
+      `UPDATE taps SET status = 'failed', detail = 'Expired: the 24-hour reply window closed.', updated_at = ? WHERE status = 'queued' AND created_at < ?`,
+      now, now - TAP_MAX_AGE,
+    );
+    this.sql.exec(`DELETE FROM sends WHERE created_at < ?`, now - 2 * DAY);
+    this.sql.exec(`DELETE FROM events WHERE created_at < ? AND status IN ('sent','skipped','failed')`, now - 90 * DAY);
+    this.sql.exec(`DELETE FROM taps WHERE created_at < ? AND status IN ('sent','skipped','failed')`, now - 30 * DAY);
+  }
+
+  /* =============================================================== dashboard */
+
+  async overview() {
+    this.ready();
+    const now = Date.now();
+    // The dashboard polls every 15 seconds while open: log every webhook until shortly after it stops.
+    this.watchingUntil = now + 2 * MINUTE;
+    const limits = limitsFrom(this.env);
+    const stats = new Map(
+      this.sql.exec<{ rule_id: number; matched: number; dms: number; links: number; clicks: number; failed: number }>(`SELECT * FROM rule_stats`)
+        .toArray()
+        .map(({ rule_id, ...s }) => [rule_id, s]),
+    );
+    // Capped, so a long queue doesn't cost thousands of row reads on every dashboard poll.
+    const queued = Math.min(
+      QUEUE_COUNT_CAP,
+      this.sql.exec<{ n: number }>(
+        `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE status IN ('queued','sending') LIMIT ?)) + (SELECT COUNT(*) FROM (SELECT 1 FROM taps WHERE status IN ('queued','sending') LIMIT ?)) AS n`,
+        QUEUE_COUNT_CAP, QUEUE_COUNT_CAP,
+      ).one().n,
+    );
+    const ruleName = new Map(this.rules().map((r) => [r.id, r.name]));
+    const events = this.sql.exec<EventRow>(`SELECT * FROM events ORDER BY created_at DESC LIMIT 40`).toArray();
+    const taps = this.sql.exec<TapRow>(`SELECT * FROM taps ORDER BY created_at DESC LIMIT 20`).toArray();
+    const activity = [
+      ...events.map((e) => ({
+        kind: "comment" as const, id: e.comment_id, at: e.created_at, updated_at: e.updated_at, username: e.username, user_id: e.user_id,
+        text: e.text, rule: ruleName.get(e.rule_id) ?? null, status: e.status, detail: e.detail, public_status: e.public_status,
+      })),
+      ...taps.map((t) => ({
+        kind: "tap" as const, id: t.mid, at: t.created_at, updated_at: t.updated_at, username: null, user_id: t.user_id,
+        text: null, rule: ruleName.get(t.rule_id) ?? null, status: t.status, detail: t.detail, public_status: null,
+      })),
+    ].sort((a, b) => b.at - a.at).slice(0, 50);
+
+    return {
+      account: {
+        id: this.kv("ig_id"),
+        username: this.kv("username"),
+        name: this.kv("name"),
+        picture: this.kv("picture"),
+        mode: this.kv("mode"),
+        page_linked: !!this.kv("page_id"),
+        // Where DMs go now: the linked Page, or the Instagram account (after Meta refused the Page route, or with no Page).
+        dm_route: this.kv("mode") === "unified" && this.kv("page_id") && this.kv("page_token") && this.kv("dm_route") !== "ig" ? "page" : "ig",
+        connected_at: this.num("connected_at") || null,
+      },
+      status: {
+        ...this.health(),
+        last_webhook_at: this.num("last_webhook_at") || null,
+        last_comment_at: this.num("last_comment_at") || null,
+        last_tap_at: this.num("last_tap_at") || null,
+        paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
+        pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
+        pause_reason: this.pausedUntil() > now ? this.kv("pause_reason") : null,
+        token_expires_at: this.kv("mode") === "instagram" ? this.num("token_expires_at") || null : null,
+      },
+      limits,
+      usage: {
+        dm_hour: this.dmUsed(now),
+        public_hour: this.countSends("public", now - HOUR),
+        public_day: this.countSends("public", now - DAY),
+        queued,
+        queued_more: queued >= QUEUE_COUNT_CAP,
+      },
+      rules: this.rules().map((r) => ({ ...r, stats: stats.get(r.id) ?? { matched: 0, dms: 0, links: 0, clicks: 0, failed: 0 } })),
+      activity,
+      // Stored webhooks plus the ones only kept in memory, newest first.
+      webhooks: [
+        ...this.sql.exec<{ at: number; kind: string; who: string | null; text: string | null; outcome: string | null }>(
+          `SELECT at, kind, who, text, outcome FROM hooklog ORDER BY id DESC LIMIT 30`,
+        ).toArray(),
+        ...this.quiet,
+      ].sort((a, b) => b.at - a.at).slice(0, 30),
+    };
+  }
+
+  /** Recent posts and Reels for the picker. Cached, because Graph calls share a small budget. */
+  async media(force = false): Promise<MediaList> {
+    this.ready();
+    const now = Date.now();
+    const cached = this.kv("media_cache");
+    const fromCache = (): MediaList => (cached ? (JSON.parse(cached) as MediaList) : { items: [] });
+    if (!force && cached && now - this.num("media_cached_at") < MEDIA_CACHE_MS) return fromCache();
+    const c = await this.creds();
+    if (!c) return { items: [], error: "Not connected" };
+    const r = await graph.listMedia(c, 24);
+    if (!r.ok) return { items: fromCache().items, error: r.error.message };
+    const out: MediaList = {
+      items: (r.data.data ?? []).map((m) => ({
+        id: m.id,
+        caption: (m.caption ?? "").slice(0, 300),
+        type: m.media_product_type ?? m.media_type ?? null,
+        thumb: m.thumbnail_url ?? m.media_url ?? null,
+        permalink: m.permalink ?? null,
+        timestamp: m.timestamp ?? null,
+        ...(m.children?.data?.length ? { children: m.children.data.map((x) => x.id).filter((x): x is string => !!x) } : {}),
+      })),
+    };
+    this.setKv("media_cache", JSON.stringify(out));
+    this.setKv("media_cached_at", now);
+    return out;
+  }
+
+  async saveRule(input: unknown, id?: number): Promise<{ ok: true; id: number } | { ok: false; errors: FieldErrors }> {
+    this.ready();
+    const v = validateRule(input);
+    if (!v.ok) return v;
+    const r = v.rule;
+    const now = Date.now();
+    let altIds: string[] = [];
+    if (r.media_id) {
+      const slides = await this.slidesOf(r.media_id);
+      const before = id ? this.rule(id) : undefined;
+      if (slides) altIds = slides;
+      // Meta didn't answer: keep what we knew about this post rather than forget its slides.
+      else if (before && before.media_id === r.media_id) altIds = before.media_alt_ids;
+      else return { ok: false, errors: { media_id: "Couldn't check this post with Instagram. Try again in a minute." } };
+    }
+    const cols = [
+      r.name, r.active ? 1 : 0, r.media_id, r.media_permalink, r.media_thumb, r.media_caption, JSON.stringify(altIds), r.match_mode,
+      JSON.stringify(r.keywords), JSON.stringify(r.public_replies), r.flow, r.opener_text, r.opener_button,
+      r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0,
+    ];
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user`;
+    let ruleId: number;
+    if (id) {
+      const set = names.split(", ").map((n) => `${n} = ?`).join(", ");
+      const changed = this.sql.exec(`UPDATE rules SET ${set}, updated_at = ? WHERE id = ?`, ...cols, now, id).rowsWritten;
+      if (!changed) return { ok: false, errors: { name: "This automation no longer exists." } };
+      ruleId = id;
+    } else {
+      // Disconnecting wipes this database, numbering included. The first automation gets a
+      // number from the clock (the rest count on from it), so a tracked link in a DM from
+      // before the reconnect can't lead to a new automation that got the same number.
+      const firstId = this.kv("rule_ids_from") ? null : now;
+      ruleId = this.sql.exec<{ id: number }>(
+        `INSERT INTO rules (id, ${names}, created_at, updated_at) VALUES (?, ${cols.map(() => "?").join(", ")}, ?, ?) RETURNING id`,
+        firstId, ...cols, now, now,
+      ).one().id;
+      if (firstId) this.setKv("rule_ids_from", ruleId);
+    }
+    this.rulesCache = null;
+    return { ok: true, id: ruleId };
+  }
+
+  /**
+   * A carousel's slide ids. A comment webhook may name a slide instead of the album, so a
+   * rule pinned to a carousel matches either. Taken from the picker's cache when possible.
+   * Null when Meta couldn't be asked right now (a refusal about the post itself means it has none).
+   */
+  private async slidesOf(mediaId: string): Promise<string[] | null> {
+    const cached = this.kv("media_cache");
+    if (cached) {
+      try {
+        const hit = (JSON.parse(cached) as MediaList).items.find((m) => m.id === mediaId);
+        if (hit) return hit.children ?? [];
+      } catch {
+        /* fall through to Meta */
+      }
+    }
+    const c = await this.creds();
+    if (!c) return null;
+    const r = await graph.mediaChildren(c, mediaId);
+    if (r.ok) return (r.data.children?.data ?? []).map((x) => x.id).filter((x): x is string => !!x).slice(0, 20);
+    return r.error.kind === "permanent" ? [] : null;
+  }
+
+  async setRuleActive(id: number, active: boolean) {
+    this.ready();
+    this.sql.exec(`UPDATE rules SET active = ?, updated_at = ? WHERE id = ?`, active ? 1 : 0, Date.now(), id);
+    this.rulesCache = null;
+    return { ok: true };
+  }
+
+  async deleteRule(id: number) {
+    this.ready();
+    const now = Date.now();
+    this.sql.exec(`DELETE FROM rules WHERE id = ?`, id);
+    this.sql.exec(`DELETE FROM rule_stats WHERE rule_id = ?`, id);
+    this.sql.exec(`DELETE FROM served WHERE rule_id = ?`, id);
+    this.sql.exec(`UPDATE events SET status = 'skipped', detail = 'Automation was deleted.', updated_at = ? WHERE rule_id = ? AND status = 'queued'`, now, id);
+    this.sql.exec(`UPDATE taps SET status = 'skipped', detail = 'Automation was deleted.', updated_at = ? WHERE rule_id = ? AND status = 'queued'`, now, id);
+    this.rulesCache = null;
+    return { ok: true };
+  }
+
+  /**
+   * Dry run: which automation would this comment trigger? With no post given, automations
+   * pinned to a post count too, as if the comment were on their post; `post` says which.
+   */
+  async testMatch(text: string, mediaId: string | null) {
+    this.ready();
+    const t = String(text ?? "").slice(0, 2000);
+    const rules = this.rules();
+    let rule = pickRule(rules, mediaId ?? undefined, t);
+    if (!rule && !mediaId) {
+      const hit = pickRule(anyPost(rules), undefined, t);
+      rule = hit ? rules.find((r) => r.id === hit.id) ?? null : null;
+    }
+    return {
+      rule: rule ? { id: rule.id, name: rule.name, flow: rule.flow, pinned: !!rule.media_id, post: rule.media_id ? rule.media_caption || null : null } : null,
+    };
+  }
+
+  async retry(commentId: string) {
+    this.ready();
+    const now = Date.now();
+    // After unclear answers the first DM may have gone out, so keep that on record: if
+    // Meta now refuses a second reply, the comment is marked "Probably sent", not failed.
+    const n = this.sql.exec(
+      `UPDATE events SET status = 'queued', attempts = CASE WHEN detail LIKE 'No clear answer%' THEN 1 ELSE 0 END, next_at = ?, detail = 'Retry requested.', updated_at = ?
+       WHERE comment_id = ? AND status = 'failed' AND created_at > ?`,
+      now, now, commentId, now - PRIVATE_REPLY_MAX_AGE,
+    ).rowsWritten;
+    if (n) await this.wake(now);
+    return { ok: n > 0 };
+  }
+
+  async resume() {
+    this.ready();
+    const now = Date.now();
+    // The owner's explicit call: this ends a restriction pause too.
+    this.clearPause();
+    this.setKv("blocked_until", null);
+    this.setKv("blocked_reason", null);
+    this.setKv("backoff_ms", null);
+    this.setKv("public_paused_until", null);
+    await this.release(now);
+    return { ok: true };
+  }
+
+  /**
+   * A tracked link was opened. Returns the URL that actually went out in a DM, so guessing
+   * ids reveals nothing that hasn't been sent already (not an edited link that isn't out
+   * yet, nor one from an automation that never sent). Link-preview bots aren't counted.
+   */
+  async click(ruleId: number, count = true): Promise<string | null> {
+    this.ready();
+    const url = this.sql.exec<{ live_url: string | null }>(`SELECT live_url FROM rules WHERE id = ?`, ruleId).toArray()[0]?.live_url ?? null;
+    if (!url) return null;
+    if (count) this.bump(ruleId, "clicks");
+    return url;
+  }
+}
+
+/** The rules as if none were pinned to a post: "would the words match anywhere?" */
+const anyPost = (rules: Rule[]): Rule[] => rules.map((r) => ({ ...r, media_id: null, media_alt_ids: [] }));
+
+/** Typed in a message, it becomes the link, so the link shows where buttons don't (instagram.com). */
+export const LINK_TOKEN = "{link}";
+/** A function replacement, so "$&" and the like in a URL are kept as typed. */
+export const withLink = (text: string, url: string) => text.replaceAll(LINK_TOKEN, () => url);
+
+const utf8 = new TextEncoder();
+const utf8Length = (s: string) => utf8.encode(s).length;
+
+/** Cut a string to at most `max` UTF-8 bytes without splitting a character. */
+export function truncateUtf8(s: string, max: number): string {
+  if (max <= 0) return "";
+  if (utf8Length(s) <= max) return s;
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const n = utf8Length(ch);
+    if (used + n > max) break;
+    out += ch;
+    used += n;
+  }
+  return out;
+}

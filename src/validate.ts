@@ -1,0 +1,98 @@
+import { normalize } from "./match";
+import type { Flow, MatchMode, RuleInput } from "./types";
+
+export type FieldErrors = Partial<Record<keyof RuleInput, string>>;
+
+const MATCH: MatchMode[] = ["word", "contains", "exact", "any"];
+const FLOWS: Flow[] = ["direct", "opener"];
+
+const utf8 = new TextEncoder();
+const text = (v: unknown, max: number): string | null => (typeof v === "string" ? v.trim().slice(0, max) : null);
+const list = (v: unknown, maxItems: number, maxLen: number): string[] =>
+  Array.isArray(v) ? v.map((x) => (typeof x === "string" ? x.trim().slice(0, maxLen) : "")).filter(Boolean).slice(0, maxItems) : [];
+
+export function isHttpUrl(v: string): boolean {
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/** Only https links are stored for post thumbnails and permalinks; they end up in the dashboard. */
+const httpsOrNull = (v: string | null): string | null => (v && /^https:\/\//i.test(v) && isHttpUrl(v) ? v : null);
+
+/**
+ * Validate an automation coming from the dashboard. The limits are Meta's:
+ * button titles 20 characters, button-template text 640 characters.
+ */
+export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { ok: false; errors: FieldErrors } {
+  const o = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+  const errors: FieldErrors = {};
+
+  const name = text(o.name, 80) ?? "";
+  if (!name) errors.name = "Give this automation a name.";
+
+  const match_mode = MATCH.includes(o.match_mode as MatchMode) ? (o.match_mode as MatchMode) : "word";
+  const keywords = list(o.keywords, 20, 60);
+  if (match_mode !== "any" && keywords.length === 0) errors.keywords = "Add at least one keyword, like LINK.";
+  else if (match_mode !== "any" && keywords.some((k) => !normalize(k))) errors.keywords = "Use letters or numbers in each keyword. Emoji or symbols alone can't be matched.";
+
+  const flow = FLOWS.includes(o.flow as Flow) ? (o.flow as Flow) : "direct";
+  const link_text = text(o.link_text, 640) ?? "";
+  if (!link_text) errors.link_text = "Write the message that goes with the link.";
+  const link_url = text(o.link_url, 1000) ?? "";
+  if (!isHttpUrl(link_url)) errors.link_url = "Use a full link that starts with https://";
+  // When Meta refuses the button, the link goes out in plain text, and the whole DM must
+  // fit in 1000 bytes. Leave the link room for a short message.
+  else if (utf8.encode(link_url).length > 900) errors.link_url = "Use a shorter link, up to about 900 characters.";
+  const link_button = text(o.link_button, 20) ?? "";
+  if (!link_button) errors.link_button = "Name the button, up to 20 characters.";
+  const track_clicks = o.track_clicks === undefined ? true : !!o.track_clicks;
+  // {link} becomes the link. A counted link is a short address on this app; allow 100 characters for it.
+  if (link_text && !errors.link_url && link_text.replaceAll("{link}", () => (track_clicks ? "x".repeat(100) : link_url)).length > 640) {
+    errors.link_text = "With the link filled in, this message is longer than Instagram allows (640 characters). Shorten it.";
+  }
+
+  const opener_text = text(o.opener_text, 640);
+  const opener_button = text(o.opener_button, 20);
+  if (flow === "opener") {
+    if (!opener_text) errors.opener_text = "Write the first message people get.";
+    if (!opener_button) errors.opener_button = "Name the button, up to 20 characters.";
+  }
+
+  // Say so instead of quietly dropping replies past the limits.
+  const replies = Array.isArray(o.public_replies) ? o.public_replies.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
+  if (replies.length > 10) errors.public_replies = `Use up to 10 replies, one per line. There are ${replies.length}.`;
+  else if (replies.some((x) => x.trim().length > 300)) errors.public_replies = "Keep each reply to 300 characters or fewer.";
+
+  const media_id = text(o.media_id, 64) || null;
+  if (media_id && !/^[0-9A-Za-z_]+$/.test(media_id)) errors.media_id = "That post ID doesn't look right.";
+  // A rule that answers every comment on every post would DM everyone. Pin it to one post.
+  if (match_mode === "any" && !media_id) errors.match_mode = "To answer every comment, pick one post first.";
+
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return {
+    ok: true,
+    rule: {
+      name,
+      active: o.active === undefined ? true : !!o.active,
+      media_id,
+      media_permalink: media_id ? httpsOrNull(text(o.media_permalink, 500)) : null,
+      media_thumb: media_id ? httpsOrNull(text(o.media_thumb, 2000)) : null,
+      media_caption: media_id ? text(o.media_caption, 300) || null : null,
+      match_mode,
+      keywords: match_mode === "any" ? [] : keywords,
+      public_replies: list(o.public_replies, 10, 300),
+      flow,
+      opener_text: flow === "opener" ? opener_text : null,
+      opener_button: flow === "opener" ? opener_button : null,
+      link_text,
+      link_url,
+      link_button,
+      track_clicks,
+      once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
+    },
+  };
+}

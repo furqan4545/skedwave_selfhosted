@@ -1,0 +1,1517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Comment DM</title>
+<style nonce="{{NONCE}}">/*{{BASE_CSS}}*/
+body { padding-bottom: env(safe-area-inset-bottom); }
+body:has(dialog[open]) { overflow: hidden; }
+[hidden] { display: none !important; }
+.icon { width: 1em; height: 1em; flex: none; }
+
+/* ---------- bar: a translucent floating layer, content scrolls under it */
+.bar {
+  position: sticky; top: 0; z-index: 10;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--separator);
+}
+@media (prefers-reduced-transparency: reduce) { .bar { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+.bar-inner, .tabs, main { max-width: 60rem; margin: 0 auto; padding-left: max(1rem, env(safe-area-inset-left)); padding-right: max(1rem, env(safe-area-inset-right)); }
+.bar-inner { display: flex; align-items: center; gap: 0.5rem; min-height: 3.5rem; }
+.brand { font-weight: 700; font-size: 1.0625rem; letter-spacing: -0.01em; margin-right: auto; white-space: nowrap; }
+.bar-inner form { flex: none; }
+/* The picker shrinks before anything overlaps: at 320 px the select gives way, Sign out never moves. */
+.picker { display: flex; align-items: center; gap: 0.5rem; flex: 0 1 auto; min-width: 0; }
+.avatar { width: 2rem; height: 2rem; border-radius: 50%; object-fit: cover; background: var(--fill); flex: none; display: grid; place-items: center; font-weight: 700; font-size: 0.875rem; color: var(--secondary); }
+.picker select {
+  width: auto; flex: 0 1 auto; min-width: 0; max-width: 13rem; min-height: 2.75rem; border-color: transparent; background-color: var(--fill); border-radius: 999px;
+  font-weight: 600; padding: 0 2.25rem 0 0.875rem; appearance: none; -webkit-appearance: none; cursor: pointer; text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 6.5 8 10l3.5-3.5' fill='none' stroke='%238a8a8e' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 0.75rem center; background-size: 1rem;
+}
+/* After the base rules, so it wins. */
+@media (max-width: 30rem) {
+  .brand { display: none; }
+  .picker { margin-right: auto; }
+}
+.tabs { display: flex; gap: 0.25rem; padding-bottom: 0.625rem; overflow-x: auto; }
+.tabs [role=tab] {
+  min-height: 2.75rem; padding: 0 1rem; border: 0; border-radius: 999px; background: transparent; color: var(--secondary);
+  font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
+  transition: background-color 150ms ease-out, color 150ms ease-out, transform 100ms ease-out;
+}
+.tabs [role=tab]:hover { color: var(--label); }
+.tabs [role=tab][aria-selected=true] { background: var(--card); color: var(--label); box-shadow: var(--shadow); }
+.tabs [role=tab]:active { transform: scale(0.97); }
+
+/* ---------- layout */
+main { padding-top: 1.25rem; padding-bottom: 5rem; }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; margin-bottom: 0.25rem; }
+.lede { margin-bottom: 1rem; }
+.stack > * + * { margin-top: 1rem; }
+.card-head { padding: 1rem 1rem 0.25rem; }
+.card-head p { margin-top: 0.25rem; }
+.card-body { padding: 1rem; }
+.card-foot { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.75rem 1rem 1rem; }
+.empty { padding: 2.5rem 1.5rem; text-align: center; }
+.empty p { margin: 0.5rem auto 1.25rem; max-width: 28rem; }
+.loading { padding: 3rem 0; text-align: center; display: grid; justify-items: center; gap: 1rem; }
+
+/* ---------- banner */
+.banners { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
+.banner { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; padding: 0.875rem 1rem; border-radius: var(--radius); background: var(--warn-soft); }
+.banner > .icon { font-size: 1.25rem; color: var(--warn); margin-top: 0.125rem; grid-row: span 2; }
+.banner.bad { background: var(--bad-soft); } .banner.bad > .icon { color: var(--bad); }
+.banner.neutral { background: var(--accent-soft); } .banner.neutral > .icon { color: var(--accent); }
+.banner .actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+.banner h3 { font-size: 1rem; }
+
+/* ---------- automations */
+.rules { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.75rem; }
+.rule { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.875rem; align-items: center; padding: 0.875rem 1rem; }
+/* Off is said in words; only a real picture fades. The "Any post" tile keeps its text at
+   full contrast and just loses its fill. */
+.rule.off img.thumb { opacity: 0.45; }
+.rule.off span.thumb { background: transparent; box-shadow: inset 0 0 0 1px var(--separator); }
+.rule-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; }
+.thumb { width: 3.5rem; aspect-ratio: 4 / 5; border-radius: 0.5rem; object-fit: cover; background: var(--fill); display: grid; place-items: center; color: var(--secondary); font-size: 0.6875rem; font-weight: 600; text-align: center; line-height: 1.2; padding: 0.25rem; overflow: hidden; }
+img.thumb { padding: 0; }
+.rule-main h3 { overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.375rem; margin-top: 0.5rem; }
+.chip { display: inline-flex; align-items: center; gap: 0.125rem; min-height: 1.75rem; padding: 0 0.625rem; border-radius: 999px; background: var(--accent-soft); font-size: 0.875rem; font-weight: 500; max-width: 100%; overflow-wrap: anywhere; }
+.chip.quiet { background: var(--fill); color: var(--secondary); }
+.stats { margin-top: 0.5rem; font-size: 0.875rem; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.rule-actions { display: flex; align-items: center; gap: 0.25rem; }
+@media (max-width: 34rem) {
+  .rule { grid-template-columns: auto minmax(0, 1fr); }
+  .rule-actions { grid-column: 1 / -1; justify-content: space-between; border-top: 1px solid var(--separator); padding-top: 0.5rem; }
+}
+
+/* ---------- switch */
+.switch-hit { display: inline-flex; align-items: center; justify-content: center; min-width: 2.75rem; min-height: 2.75rem; margin: 0; cursor: pointer; }
+input.switch {
+  appearance: none; -webkit-appearance: none; flex: none; position: relative; margin: 0; cursor: pointer;
+  width: 3.1875rem; height: 1.9375rem; border-radius: 999px; border: 0; background: var(--fill);
+  transition: background-color 200ms ease-out;
+}
+input.switch::before {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 1.6875rem; height: 1.6875rem; border-radius: 50%;
+  background: #fff; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  transition: transform 250ms var(--ease-out);
+}
+input.switch:checked { background: var(--ok); }
+input.switch:checked::before { transform: translateX(1.25rem); }
+@media (prefers-contrast: more) { input.switch:not(:checked) { box-shadow: inset 0 0 0 1px var(--field-border); } }
+/* Windows Contrast themes drop backgrounds and shadows, which is all a switch, the selected
+   tab and the selected segment are drawn with. Redraw them in system colours. */
+@media (forced-colors: active) {
+  input.switch { forced-color-adjust: none; background: Canvas; box-shadow: inset 0 0 0 1px CanvasText; }
+  input.switch::before { background: CanvasText; box-shadow: none; }
+  input.switch:checked { background: Highlight; box-shadow: none; }
+  input.switch:checked::before { background: HighlightText; }
+  .tabs [role=tab][aria-selected=true], .segmented input:checked + span { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+}
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; }
+.switch-row + .switch-row { border-top: 1px solid var(--separator); margin-top: 0.5rem; padding-top: 0.5rem; }
+.switch-row label { margin: 0; cursor: pointer; }
+.switch-row .help { margin-top: 0.125rem; font-weight: 400; }
+
+/* ---------- lists, status */
+.list { list-style: none; margin: 0; padding: 0; }
+.list > li { padding: 0.875rem 1rem; }
+.list > li + li { border-top: 1px solid var(--separator); }
+.act { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.75rem; align-items: start; }
+.act-who { font-weight: 600; }
+.act-text { overflow-wrap: anywhere; margin-top: 0.125rem; }
+.act-side { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; }
+.act p + p { margin-top: 0.125rem; }
+.status { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8125rem; font-weight: 600; padding: 0.125rem 0.5rem; border-radius: 999px; white-space: nowrap; background: var(--fill); color: var(--secondary); }
+.status.ok { color: var(--ok); background: var(--ok-soft); }
+.status.warn { color: var(--warn); background: var(--warn-soft); }
+.status.bad { color: var(--bad); background: var(--bad-soft); }
+time { color: var(--secondary); font-size: 0.875rem; }
+.check { display: grid; grid-template-columns: 1.25rem minmax(0, 1fr) auto; gap: 0.75rem; align-items: start; }
+.check > .icon { font-size: 1.25rem; margin-top: 0.125rem; color: var(--secondary); }
+.check.ok > .icon { color: var(--ok); } .check.warn > .icon { color: var(--warn); } .check.bad > .icon { color: var(--bad); }
+.check h3 { font-size: 1rem; }
+.check p { overflow-wrap: anywhere; }
+.copy-row { display: flex; gap: 0.5rem; align-items: stretch; margin-top: 0.75rem; }
+.copy-row code { flex: 1; min-width: 0; display: flex; align-items: center; padding: 0.5rem 0.75rem; border-radius: var(--radius-sm); background: var(--fill); font: 0.875rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.meter { font-variant-numeric: tabular-nums; }
+.hook { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; }
+.hook p { overflow-wrap: anywhere; }
+.test-row { display: flex; gap: 0.5rem; }
+.test-row input { flex: 1; }
+.result { margin-top: 0.75rem; display: flex; gap: 0.5rem; align-items: center; }
+.split-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem; }
+/* Long usernames wrap instead of spilling out of the card on narrow screens. */
+.split-card > * { min-width: 0; max-width: 100%; }
+#account-name { overflow-wrap: anywhere; }
+#disconnect { white-space: normal; text-align: center; overflow-wrap: anywhere; padding-block: 0.5rem; }
+
+/* ---------- connect */
+.connect { max-width: 34rem; margin: 1rem auto 0; padding: 1.75rem 1.5rem; }
+.connect h1 { margin-bottom: 0.5rem; }
+.connect ol { margin: 1rem 0 1.5rem; padding-left: 1.25rem; }
+.connect li + li { margin-top: 0.5rem; }
+.connect code { font: 0.8125rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--fill); padding: 0.0625rem 0.3rem; border-radius: 0.3rem; overflow-wrap: anywhere; }
+.form-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.25rem; }
+
+/* ---------- sheet: enters and leaves along the same path, no overshoot */
+dialog { color: var(--label); }
+.sheet {
+  padding: 0; border: 0; border-radius: 1rem; background: var(--card); box-shadow: var(--shadow-sheet);
+  width: min(64rem, calc(100vw - 2rem)); max-width: none; height: min(52rem, calc(100dvh - 2rem)); max-height: none; overflow: clip;
+  opacity: 0; transform: translateY(1.5rem) scale(0.985);
+  transition: opacity 220ms ease-out, transform 380ms var(--ease-out), overlay 380ms allow-discrete, display 380ms allow-discrete;
+}
+.sheet[open] { display: flex; flex-direction: column; opacity: 1; transform: none; }
+@starting-style { .sheet[open] { opacity: 0; transform: translateY(1.5rem) scale(0.985); } }
+dialog::backdrop { background: rgba(0, 0, 0, 0); transition: background-color 250ms ease-out, overlay 380ms allow-discrete, display 380ms allow-discrete; }
+dialog[open]::backdrop { background: rgba(0, 0, 0, 0.4); }
+@starting-style { dialog[open]::backdrop { background: rgba(0, 0, 0, 0); } }
+@media (max-width: 40rem) {
+  .sheet { width: 100vw; height: calc(100dvh - 0.75rem); margin: auto 0 0; border-radius: 1rem 1rem 0 0; transform: translateY(100%); opacity: 1; }
+  @starting-style { .sheet[open] { transform: translateY(100%); opacity: 1; } }
+}
+.sheet-form { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.sheet-head { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 0.5rem; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--separator); }
+.sheet-head h2 { font-size: 1.0625rem; text-align: center; }
+.sheet-head > :first-child { justify-self: start; }
+.sheet-head > :last-child { justify-self: end; }
+.sheet-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: grid; grid-template-columns: minmax(0, 1fr) 19rem; gap: 1.75rem; padding: 1.25rem 1.5rem 2rem; align-items: start; }
+@media (max-width: 52rem) { .sheet-body { grid-template-columns: minmax(0, 1fr); padding: 1rem 1rem 2rem; } }
+.editor > * + * { margin-top: 1.25rem; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.625rem; }
+.group { background: var(--bg); border-radius: var(--radius); padding: 1rem; }
+.group > * + * { margin-top: 1rem; }
+.help { font-size: 0.875rem; color: var(--secondary); margin-top: 0.375rem; }
+.label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.counter { flex: none; white-space: nowrap; font-size: 0.8125rem; font-weight: 400; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.form-error { padding: 0.75rem 1rem; border-radius: var(--radius-sm); background: var(--bad-soft); color: var(--bad); font-weight: 500; }
+.sheet-foot { padding-top: 0.5rem; }
+
+.segmented { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: 0.625rem; background: var(--fill); max-width: 100%; }
+.segmented label { position: relative; margin: 0; font-weight: 500; }
+.segmented input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.segmented span { display: flex; align-items: center; justify-content: center; min-height: 2.5rem; padding: 0 0.875rem; border-radius: 0.5rem; font-size: 0.9375rem; transition: background-color 150ms ease-out, box-shadow 150ms ease-out; }
+.segmented input:checked + span { background: var(--raised); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14); font-weight: 600; }
+.segmented input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 1px; }
+
+.chip-input { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; min-height: 2.75rem; padding: 0.3125rem 0.5rem; border: 1px solid var(--field-border); border-radius: var(--radius-sm); background: var(--card); cursor: text; }
+.chip-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.chip-input input { flex: 1; min-width: 9rem; min-height: 2rem; border: 0; padding: 0 0.25rem; background: transparent; font: inherit; color: var(--label); outline: none; }
+.chip-input .chip button { display: grid; place-items: center; width: 1.75rem; height: 1.75rem; margin-right: -0.5rem; border: 0; border-radius: 50%; background: transparent; color: var(--secondary); cursor: pointer; font-size: 0.875rem; }
+.chip-input .chip button:hover { color: var(--label); }
+
+.media-tools { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.75rem; }
+.media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: 0.625rem; margin-top: 0.5rem; max-height: 19rem; overflow: auto; padding: 8px; }
+.media-grid button {
+  position: relative; aspect-ratio: 4 / 5; padding: 0; border: 0; border-radius: 0.5rem; overflow: hidden; cursor: pointer;
+  background: var(--fill); color: var(--secondary); font: inherit; font-size: 0.75rem; transition: transform 100ms ease-out;
+}
+.media-grid button:active { transform: scale(0.97); }
+.media-grid img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* Selected is a filled ring plus a tick; keyboard focus is a separate outer ring, so the two never look alike. */
+.media-grid button[aria-pressed=true] { box-shadow: 0 0 0 3px var(--accent); }
+.media-grid button:focus-visible { outline: 2px solid var(--label); outline-offset: 5px; }
+.media-grid .tick { position: absolute; top: 0.375rem; right: 0.375rem; width: 1.5rem; height: 1.5rem; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: none; place-items: center; font-size: 0.875rem; }
+.media-grid [aria-pressed=true] .tick { display: grid; }
+.media-grid .kind { position: absolute; left: 0.375rem; bottom: 0.375rem; padding: 0 0.375rem; border-radius: 0.25rem; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 0.6875rem; font-weight: 600; line-height: 1.4; }
+
+/* ---------- live DM preview: the one element with personality */
+.preview { position: sticky; top: 0; }
+@media (max-width: 52rem) { .preview { position: static; } }
+.preview-label { font-size: 0.8125rem; font-weight: 600; color: var(--secondary); margin-bottom: 0.5rem; }
+.phone { border-radius: 1.75rem; border: 1px solid var(--separator); background: var(--bg); padding: 1rem 0.875rem 1.25rem; font-size: 0.9375rem; line-height: 1.4; }
+.pv-section { font-size: 0.75rem; font-weight: 600; color: var(--secondary); margin-bottom: 0.5rem; }
+.pv-comment { display: grid; grid-template-columns: 1.75rem 1fr; gap: 0.5rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--separator); }
+.pv-dot { width: 1.75rem; height: 1.75rem; border-radius: 50%; background: var(--fill); }
+.pv-dot.me { background: var(--accent-soft); }
+.pv-comment p, .pv-reply p { overflow-wrap: anywhere; }
+.pv-reply { grid-column: 2; display: grid; grid-template-columns: 1.5rem 1fr; gap: 0.5rem; margin-top: 0.5rem; }
+.pv-reply .pv-dot { width: 1.5rem; height: 1.5rem; }
+.pv-thread { display: flex; flex-direction: column; gap: 0.375rem; padding-top: 0.875rem; }
+.pv-card { align-self: flex-start; max-width: 88%; border-radius: 1.125rem; background: var(--bubble-them); overflow: hidden; }
+.pv-card p { padding: 0.5rem 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pv-btn { padding: 0.5rem 0.875rem; border-top: 1px solid var(--separator); text-align: center; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
+.pv-me { align-self: flex-end; max-width: 80%; border-radius: 1.125rem; padding: 0.5rem 0.875rem; background: var(--bubble-me); color: var(--on-bubble-me); overflow-wrap: anywhere; }
+.pv-note { align-self: center; font-size: 0.75rem; color: var(--secondary); padding: 0.25rem 0; }
+.pv-empty { color: var(--secondary); font-style: italic; }
+
+/* ---------- alert */
+.alert {
+  border: 0; border-radius: 1rem; padding: 1.5rem 1.25rem 1.25rem; width: min(22rem, calc(100vw - 2rem)); text-align: center;
+  background: var(--raised); box-shadow: var(--shadow-sheet);
+  opacity: 0; transform: scale(0.96);
+  transition: opacity 180ms ease-out, transform 260ms var(--ease-out), overlay 260ms allow-discrete, display 260ms allow-discrete;
+}
+.alert[open] { opacity: 1; transform: none; }
+@starting-style { .alert[open] { opacity: 0; transform: scale(0.96); } }
+.alert h2 { font-size: 1.0625rem; }
+.alert p { margin-top: 0.5rem; color: var(--secondary); font-size: 0.9375rem; }
+.alert .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 1.25rem; }
+
+/* ---------- toast */
+.toast {
+  position: fixed; left: 50%; bottom: calc(1.25rem + env(safe-area-inset-bottom)); z-index: 50;
+  width: max-content; max-width: min(32rem, calc(100vw - 2rem)); padding: 0.75rem 1.125rem; border-radius: 1.375rem;
+  background: var(--label); color: var(--bg); font-weight: 600; text-align: center; overflow-wrap: anywhere; box-shadow: var(--shadow-sheet);
+  opacity: 0; transform: translate(-50%, 1rem); pointer-events: none;
+  transition: opacity 200ms ease-out, transform 320ms var(--ease-out);
+}
+.toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+
+/* Reduced motion: the same surfaces, faded in place instead of moved. */
+@media (prefers-reduced-motion: reduce) {
+  .sheet, .alert { transform: none; opacity: 0; }
+  .sheet[open], .alert[open] { transform: none; opacity: 1; }
+  @starting-style { .sheet[open], .alert[open] { transform: none; opacity: 0; } }
+  .toast, .toast.show { transform: translateX(-50%); }
+  .tabs [role=tab]:active, .media-grid button:active { transform: none; }
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-inner">
+    <span class="brand">Comment DM</span>
+    <div class="picker" id="picker" hidden>
+      <span class="avatar" id="avatar" aria-hidden="true"></span>
+      <label class="visually-hidden" for="account-select">Instagram account</label>
+      <select id="account-select"></select>
+    </div>
+    <form method="post" action="/logout"><button class="btn plain" type="submit">Sign out</button></form>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Sections" id="tabs" hidden>
+    <button role="tab" type="button" id="tab-automations" aria-controls="panel-automations" aria-selected="true">Automations</button>
+    <button role="tab" type="button" id="tab-activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button>
+    <button role="tab" type="button" id="tab-setup" aria-controls="panel-setup" aria-selected="false" tabindex="-1">Setup</button>
+  </div>
+</header>
+
+<main id="main">
+  <div class="loading" id="loading" role="status">
+    <p class="muted" id="loading-text">Loading…</p>
+    <button class="btn" type="button" id="loading-retry" hidden>Try again</button>
+  </div>
+
+  <section id="connect" class="card connect" aria-labelledby="connect-title" hidden>
+    <h1 id="connect-title">Connect your Instagram account</h1>
+    <p class="muted">Paste an access token from your Meta app. Comment DM finds the Instagram account it belongs to and turns on comment notifications for it.</p>
+    <ol class="small">
+      <li>In Meta Business Settings, open <strong>System users</strong> and generate a token for your app. Set it to never expire.</li>
+      <li>Give it <code>instagram_basic</code>, <code>instagram_manage_comments</code>, <code>instagram_manage_messages</code>, <code>pages_show_list</code>, <code>pages_manage_metadata</code>, <code>pages_read_engagement</code> and <code>business_management</code>.</li>
+      <li>Paste it below. It's encrypted before it's stored.</li>
+    </ol>
+    <form id="connect-form" novalidate>
+      <label for="token">Access token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="EAA…" aria-describedby="token-help token-error">
+      <p class="help" id="token-help">Starts with EAA for Facebook login, or IG for Instagram login.</p>
+      <p class="error-text" id="token-error" role="alert" hidden></p>
+      <div class="form-actions">
+        <button class="btn" type="button" id="connect-cancel" hidden>Cancel</button>
+        <button class="btn primary" type="submit" id="connect-submit">Connect account</button>
+      </div>
+    </form>
+  </section>
+
+  <div class="banners" id="banners" hidden></div>
+
+  <section role="tabpanel" id="panel-automations" aria-labelledby="tab-automations" hidden>
+    <div class="section-head">
+      <h1>Automations</h1>
+      <button class="btn primary" type="button" id="new-rule">New automation</button>
+    </div>
+    <p class="muted small lede meter" id="usage"></p>
+    <ul class="rules" id="rules"></ul>
+    <div class="card empty" id="rules-empty" hidden>
+      <h2>No automations yet</h2>
+      <p class="muted">An automation sends a DM with your link when someone comments a word like LINK on your posts.</p>
+      <button class="btn primary" type="button" id="new-rule-empty">New automation</button>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="panel-activity" aria-labelledby="tab-activity" hidden>
+    <div class="section-head"><h1>Activity</h1></div>
+    <p class="muted small lede">Comments that matched an automation, newest first.</p>
+    <div class="card"><ul class="list" id="activity"></ul></div>
+    <div class="card empty" id="activity-empty" hidden>
+      <h2>Nothing yet</h2>
+      <p class="muted">When someone comments one of your keywords, it shows up here with what was sent.</p>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="panel-setup" aria-labelledby="tab-setup" hidden class="stack">
+    <div class="section-head"><h1>Setup</h1></div>
+
+    <div class="card">
+      <div class="card-head"><h2>Checklist</h2></div>
+      <ul class="list" id="checklist"></ul>
+      <div class="card-foot">
+        <button class="btn" type="button" id="check-now">Check now</button>
+        <button class="btn" type="button" id="resubscribe">Turn webhooks on again</button>
+      </div>
+    </div>
+
+    <div class="card card-body">
+      <h2>Webhook address</h2>
+      <p class="muted small">In your Meta app, open Webhooks for Instagram, paste this address and the verify token you saved as <code>META_VERIFY_TOKEN</code>, then subscribe to comments, messages and messaging_postbacks.</p>
+      <div class="copy-row"><code id="webhook-url"></code><button class="btn" type="button" id="copy-webhook">Copy</button></div>
+    </div>
+
+    <div class="card card-body">
+      <h2>Try a comment</h2>
+      <p class="muted small">See which automation a comment would trigger. Nothing is sent.</p>
+      <form class="test-row" id="test-form" novalidate>
+        <label class="visually-hidden" for="test-text">Comment text</label>
+        <input id="test-text" type="text" placeholder="Type a comment, like “link please”" autocomplete="off" maxlength="300">
+        <button class="btn" type="submit">Test</button>
+      </form>
+      <p class="result small" id="test-result" role="status"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Recent webhooks</h2><p class="muted small">Matches are kept here. Other webhooks show for a while, but may not be kept. Updates every 15 seconds.</p></div>
+      <ul class="list" id="hooks"></ul>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Limits</h2><p class="muted small">Sending pauses when a limit is reached and picks up again on its own.</p></div>
+      <ul class="list meter" id="limits"></ul>
+    </div>
+
+    <div class="card split-card">
+      <div><h2>More accounts</h2><p class="muted small">Answer comments on several Instagram accounts from this dashboard.</p></div>
+      <button class="btn" type="button" id="add-account">Connect another account</button>
+    </div>
+
+    <div class="card split-card">
+      <div><h2 id="account-name"></h2><p class="muted small" id="account-meta"></p></div>
+      <button class="btn danger" type="button" id="disconnect">Disconnect</button>
+    </div>
+  </section>
+</main>
+
+<dialog id="editor" class="sheet" aria-labelledby="editor-title">
+  <form id="editor-form" class="sheet-form" novalidate>
+    <div class="sheet-head">
+      <button type="button" class="btn plain" id="editor-cancel">Cancel</button>
+      <h2 id="editor-title">New automation</h2>
+      <button type="submit" class="btn primary" id="save-rule">Save</button>
+    </div>
+    <div class="sheet-body">
+      <div class="editor">
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+
+        <div>
+          <label for="f-name">Name</label>
+          <input id="f-name" type="text" maxlength="80" placeholder="Free guide" autocomplete="off" aria-describedby="err-name">
+          <p class="error-text" id="err-name" hidden></p>
+        </div>
+
+        <fieldset>
+          <legend>Which post</legend>
+          <div class="segmented" role="radiogroup" aria-label="Which post">
+            <label><input type="radio" name="scope" value="any"><span>Any post</span></label>
+            <label><input type="radio" name="scope" value="one"><span>One post</span></label>
+          </div>
+          <div id="media-picker" hidden>
+            <div class="media-tools">
+              <p class="small muted" id="media-status" role="status"></p>
+              <button type="button" class="btn plain" id="media-refresh">Refresh</button>
+            </div>
+            <div class="media-grid" id="media-grid" role="group" aria-label="Your recent posts and Reels"></div>
+          </div>
+          <p class="error-text" id="err-media_id" tabindex="-1" hidden></p>
+        </fieldset>
+
+        <fieldset>
+          <legend>When someone comments</legend>
+          <div class="group">
+            <div>
+              <div class="segmented" role="radiogroup" aria-label="How to match" id="match-mode">
+                <label><input type="radio" name="match_mode" value="word"><span>Word</span></label>
+                <label><input type="radio" name="match_mode" value="contains"><span>Contains</span></label>
+                <label><input type="radio" name="match_mode" value="exact"><span>Exact</span></label>
+                <label><input type="radio" name="match_mode" value="any"><span>Any</span></label>
+              </div>
+              <p class="help" id="match-help"></p>
+              <p class="error-text" id="err-match_mode" tabindex="-1" hidden></p>
+            </div>
+            <div id="keyword-field">
+              <label for="f-keyword">Keywords</label>
+              <div class="chip-input" id="chip-input">
+                <span class="chips" id="chips" role="list"></span>
+                <input id="f-keyword" type="text" autocomplete="off" autocapitalize="off" maxlength="60" placeholder="Type a word, then press Return" aria-describedby="keyword-help err-keywords">
+              </div>
+              <p class="help" id="keyword-help">Capitals, accents and punctuation don't matter, so LINK also matches “link!”.</p>
+              <p class="error-text" id="err-keywords" hidden></p>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Send this DM</legend>
+          <div class="group">
+            <div>
+              <div class="segmented" role="radiogroup" aria-label="How the link is sent">
+                <label><input type="radio" name="flow" value="direct"><span>Send the link</span></label>
+                <label><input type="radio" name="flow" value="opener"><span>Ask first</span></label>
+              </div>
+              <p class="help" id="flow-help"></p>
+            </div>
+            <div id="opener-fields" class="stack">
+              <div>
+                <div class="label-row"><label for="f-opener_text">First message</label><span class="counter" data-for="f-opener_text"></span></div>
+                <textarea id="f-opener_text" maxlength="640" placeholder="Thanks for commenting! Want the guide?" aria-describedby="err-opener_text"></textarea>
+                <p class="error-text" id="err-opener_text" hidden></p>
+              </div>
+              <div>
+                <div class="label-row"><label for="f-opener_button">Button</label><span class="counter" data-for="f-opener_button"></span></div>
+                <input id="f-opener_button" type="text" maxlength="20" placeholder="Send me the link" autocomplete="off" aria-describedby="err-opener_button">
+                <p class="error-text" id="err-opener_button" hidden></p>
+              </div>
+            </div>
+            <div>
+              <div class="label-row"><label for="f-link_text" id="link-text-label">Message</label><span class="counter" data-for="f-link_text"></span></div>
+              <textarea id="f-link_text" maxlength="640" placeholder="Here's the free guide you asked for." aria-describedby="link-text-help err-link_text"></textarea>
+              <p class="help" id="link-text-help">Type {link} where the link should appear in the text, for people reading on instagram.com.</p>
+              <p class="error-text" id="err-link_text" hidden></p>
+            </div>
+            <div>
+              <div class="label-row"><label for="f-link_button">Link button</label><span class="counter" data-for="f-link_button"></span></div>
+              <input id="f-link_button" type="text" maxlength="20" placeholder="Open the guide" autocomplete="off" aria-describedby="link-button-help err-link_button">
+              <p class="help" id="link-button-help">Buttons show in the Instagram app, not on instagram.com. To reach people on the web too, add {link} to the message.</p>
+              <p class="error-text" id="err-link_button" hidden></p>
+            </div>
+            <div>
+              <label for="f-link_url">Link</label>
+              <input id="f-link_url" type="url" inputmode="url" maxlength="1000" placeholder="https://" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err-link_url">
+              <p class="error-text" id="err-link_url" hidden></p>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Reply in public</legend>
+          <label class="visually-hidden" for="f-public">Public replies</label>
+          <textarea id="f-public" placeholder="Sent! Check your DMs" aria-describedby="public-help err-public_replies"></textarea>
+          <div class="label-row">
+            <p class="help" id="public-help">Optional. Up to 10 replies, one per line, 300 characters each. One is picked at random each time.</p>
+            <span class="counter" id="public-count"></span>
+          </div>
+          <p class="error-text" id="err-public_replies" hidden></p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Options</legend>
+          <div class="group">
+            <div class="switch-row">
+              <div><label for="f-active">Answer comments</label><p class="help" id="help-active">Off keeps the automation but stops it answering.</p></div>
+              <input id="f-active" type="checkbox" role="switch" class="switch" aria-describedby="help-active">
+            </div>
+            <div class="switch-row">
+              <div><label for="f-once_per_user">Once per person</label><p class="help" id="help-once">Someone who comments again doesn't get a second DM.</p></div>
+              <input id="f-once_per_user" type="checkbox" role="switch" class="switch" aria-describedby="help-once">
+            </div>
+            <div class="switch-row">
+              <div><label for="f-track_clicks">Count link opens</label><p class="help" id="help-clicks">The link goes through this app first, in the button and wherever you typed {link}, so opens can be counted.</p></div>
+              <input id="f-track_clicks" type="checkbox" role="switch" class="switch" aria-describedby="help-clicks">
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="sheet-foot" id="editor-foot" hidden>
+          <button type="button" class="btn danger" id="delete-rule">Delete automation</button>
+        </div>
+      </div>
+
+      <aside class="preview" aria-labelledby="preview-label">
+        <p class="preview-label" id="preview-label">Preview</p>
+        <div class="phone" aria-live="off">
+          <p class="pv-section">Comment on your post</p>
+          <div class="pv-comment">
+            <span class="pv-dot"></span>
+            <p><strong>someone</strong> <span id="pv-comment"></span></p>
+            <div class="pv-reply" id="pv-reply" hidden><span class="pv-dot me"></span><p><strong>you</strong> <span id="pv-reply-text"></span></p></div>
+          </div>
+          <div class="pv-thread" id="pv-thread"></div>
+        </div>
+      </aside>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm" class="alert" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button class="btn" value="cancel" id="confirm-cancel" autofocus>Cancel</button>
+      <button class="btn danger" value="ok" id="confirm-ok"></button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script nonce="{{NONCE}}">
+(() => {
+  "use strict";
+
+  /* ------------------------------------------------------------ helpers */
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+  /** Build elements without ever parsing HTML: every string becomes text. */
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? "" : String(v));
+    }
+    for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+    return el;
+  }
+
+  const SVG = "http://www.w3.org/2000/svg";
+  const ICONS = {
+    check: ["M3.5 8.5l3 3 6-7"],
+    clock: ["M8 4.75V8l2.25 1.5", { circle: [8, 8, 6.25] }],
+    minus: ["M4.5 8h7"],
+    alert: ["M8 2.25l6.25 11.25H1.75z", "M8 6.5v3", "M8 11.6v.05"],
+    info: [{ circle: [8, 8, 6.25] }, "M8 7.25v4", "M8 4.9v.05"],
+    x: ["M4.75 4.75l6.5 6.5M11.25 4.75l-6.5 6.5"],
+    pause: ["M6 4.5v7M10 4.5v7"],
+  };
+  function icon(name) {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const part of ICONS[name] || []) {
+      let node;
+      if (typeof part === "string") { node = document.createElementNS(SVG, "path"); node.setAttribute("d", part); }
+      else { node = document.createElementNS(SVG, "circle"); const [cx, cy, r] = part.circle; node.setAttribute("cx", cx); node.setAttribute("cy", cy); node.setAttribute("r", r); }
+      svg.append(node);
+    }
+    return svg;
+  }
+
+  const safeHttps = (u) => (typeof u === "string" && /^https:\/\//i.test(u) ? u : null);
+  const truncate = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  function ago(t) {
+    const diff = (t - Date.now()) / 1000, a = Math.abs(diff);
+    if (a < 45) return diff <= 0 ? "just now" : "in a moment";
+    if (a < 3600) return rtf.format(Math.round(diff / 60), "minute");
+    if (a < 86400) return rtf.format(Math.round(diff / 3600), "hour");
+    return rtf.format(Math.round(diff / 86400), "day");
+  }
+  const when = (t) => h("time", { datetime: new Date(t).toISOString(), title: new Date(t).toLocaleString() }, ago(t));
+
+  async function api(path, method = "GET", body) {
+    const opts = { method, credentials: "same-origin", headers: {} };
+    if (method !== "GET") opts.headers["x-cdm"] = "1";
+    if (body !== undefined) { opts.headers["content-type"] = "application/json"; opts.body = JSON.stringify(body); }
+    let res;
+    try { res = await fetch("/api" + path, opts); }
+    catch { throw new Error("Can't reach the server. Check your connection and try again."); }
+    if (res.status === 401) { location.assign("/login"); throw new Error("Your session ended."); }
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = new Error((data && data.error) || "Something went wrong. Try again.");
+      err.status = res.status; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function busy(btn, fn) {
+    if (btn.getAttribute("aria-busy") === "true") return;
+    btn.setAttribute("aria-busy", "true");
+    try { return await fn(); } finally { btn.removeAttribute("aria-busy"); }
+  }
+
+  /** Stays long enough to read (longer messages stay longer) and waits while the pointer is on it. */
+  let toastTimer, toastMs = 0;
+  function toast(msg) {
+    const t = $("#toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    toastMs = Math.min(10_000, 2_500 + String(msg).length * 55);
+    armToast();
+  }
+  function armToast() {
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $("#toast").classList.remove("show"), toastMs);
+  }
+  $("#toast").addEventListener("mouseenter", () => clearTimeout(toastTimer));
+  $("#toast").addEventListener("mouseleave", armToast);
+
+  /** The only alerts in the app: for actions that can't be undone. Cancel is the default. */
+  function confirmAction({ title, text, action }) {
+    return new Promise((resolve) => {
+      const d = $("#confirm");
+      $("#confirm-title").textContent = title;
+      $("#confirm-text").textContent = text;
+      $("#confirm-ok").textContent = action;
+      d.returnValue = "";
+      d.addEventListener("close", () => resolve(d.returnValue === "ok"), { once: true });
+      d.showModal();
+      $("#confirm-cancel").focus();
+    });
+  }
+
+  /* -------------------------------------------------------------- state */
+  const state = { accounts: [], current: null, ov: null, ovKey: "", tab: "automations", media: null, mediaError: null, mediaFor: null, bannerSig: "" };
+  /**
+   * API path for an account. Handlers pass the account they were drawn for, so an action
+   * can never land on another account after a switch.
+   */
+  const acc = (p = "", id = state.current) => `/accounts/${encodeURIComponent(id)}${p}`;
+  const currentAccount = () => state.accounts.find((a) => a.id === state.current);
+
+  /* ----------------------------------------------------------- accounts */
+  async function loadAccounts(selectId) {
+    const { accounts } = await api("/accounts");
+    state.accounts = accounts;
+    if (!accounts.length) { state.current = null; state.ov = null; $("#loading").hidden = true; $("#picker").hidden = true; showConnect(false); return; }
+    let saved = selectId;
+    try { saved = saved || localStorage.getItem("cdm:account"); } catch {}
+    await switchAccount(accounts.some((a) => a.id === saved) ? saved : accounts[0].id);
+  }
+
+  /** Nothing from the previous account stays on screen: its panels hide until the new one has loaded. */
+  async function switchAccount(id) {
+    state.current = id;
+    try { localStorage.setItem("cdm:account", id); } catch {}
+    state.ov = null; state.ovKey = ""; state.media = null; state.bannerSig = "";
+    // A test result belongs to the account it was run on.
+    $("#test-result").replaceChildren();
+    $("#test-text").value = "";
+    renderPicker();
+    showApp();
+    const a = currentAccount();
+    showLoading(a ? `Loading @${a.username}…` : "Loading…");
+    await loadOverview();
+  }
+
+  function showLoading(text) {
+    $("#loading-text").textContent = text;
+    $("#loading-retry").hidden = true;
+    $("#loading").hidden = false;
+    $("#banners").hidden = true;
+    $$("[role=tabpanel]").forEach((p) => (p.hidden = true));
+  }
+
+  function showLoadError(message) {
+    $("#loading-text").textContent = message;
+    $("#loading-retry").hidden = false;
+    $("#loading").hidden = false;
+  }
+
+  $("#loading-retry").addEventListener("click", async () => {
+    showLoading("Loading…");
+    await (state.current ? loadOverview() : loadAccounts()).catch((e) => showLoadError(e.message));
+    // The button hid itself while it had focus: put focus back on it, or on the page that loaded.
+    if (focusLost()) { const b = $("#loading-retry"); (b.hidden ? $("#tab-" + state.tab) : b).focus(); }
+  });
+
+  function renderPicker() {
+    const sel = $("#account-select");
+    sel.replaceChildren(...state.accounts.map((a) => h("option", { value: a.id }, "@" + a.username)));
+    sel.value = state.current;
+    const a = currentAccount();
+    const av = $("#avatar");
+    av.replaceChildren();
+    const pic = a && safeHttps(a.picture);
+    if (pic) {
+      const img = h("img", { src: pic, alt: "", class: "avatar", referrerpolicy: "no-referrer" });
+      img.addEventListener("error", () => img.replaceWith(String(a.username || "?").slice(0, 1).toUpperCase()));
+      av.append(img);
+    } else av.append(String((a && a.username) || "?").slice(0, 1).toUpperCase());
+    $("#picker").hidden = false;
+  }
+
+  /*
+   * Picking an account loads it, but looking through the list with the keyboard doesn't.
+   * On Windows the arrow keys change a closed list's value right away, so a change that
+   * comes straight from one of those keys waits until Enter, or until focus leaves the list.
+   */
+  {
+    const sel = $("#account-select");
+    let browsing = false;
+    const commit = () => { if (sel.value && sel.value !== state.current) switchAccount(sel.value); };
+    sel.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") return commit();
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (/^(Arrow|Page)/.test(e.key) || e.key === "Home" || e.key === "End" || e.key.length === 1) {
+        browsing = true;
+        setTimeout(() => (browsing = false));
+      }
+    });
+    sel.addEventListener("change", () => { if (!browsing) commit(); });
+    sel.addEventListener("blur", commit);
+  }
+
+  /* ------------------------------------------------------------ connect */
+  function showConnect(cancellable) {
+    $("#connect").hidden = false;
+    $("#connect-cancel").hidden = !cancellable;
+    $("#loading").hidden = true;
+    $("#tabs").hidden = true;
+    $("#banners").hidden = true;
+    $$("[role=tabpanel]").forEach((p) => (p.hidden = true));
+    $("#token-error").hidden = true;
+    $("#token").removeAttribute("aria-invalid");
+    $("#token").focus();
+  }
+
+  function showApp() {
+    $("#connect").hidden = true;
+    $("#tabs").hidden = false;
+    setTab(state.tab, false);
+  }
+
+  $("#connect-cancel").addEventListener("click", () => {
+    $("#token").value = "";
+    showApp();
+    if (state.ov) render();
+    else { showLoading("Loading…"); loadOverview(); }
+    $("#account-select").focus();
+  });
+  $("#add-account").addEventListener("click", () => showConnect(true));
+
+  $("#connect-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#token"), err = $("#token-error");
+    const fail = (msg) => { err.textContent = msg; err.hidden = false; input.setAttribute("aria-invalid", "true"); input.focus(); };
+    const token = input.value.trim();
+    if (!token) return fail("Paste your access token first.");
+    await busy($("#connect-submit"), async () => {
+      try {
+        const r = await api("/accounts/connect", "POST", { token });
+        const ok = r.accounts.filter((a) => a.ok);
+        if (!ok.length) return fail(r.accounts.map((a) => `@${a.username}: ${a.detail}`).join(" ") || "Nothing was connected.");
+        input.value = "";
+        err.hidden = true;
+        input.removeAttribute("aria-invalid");
+        const off = ok.filter((a) => !a.subscribed);
+        // Open the account that needs attention, so Setup shows its webhooks.
+        await loadAccounts((off[0] || ok[0]).id);
+        toast(off.length ? `Connected, but webhooks are off for @${off[0].username}. See Setup.` : ok.length === 1 ? `Connected @${ok[0].username}` : `Connected ${ok.length} accounts`);
+        // The connect form just closed with focus in it: put focus somewhere that's on screen.
+        if (off.length) setTab("setup", true);
+        else $("#account-select").focus();
+      } catch (ex) { fail(ex.message); }
+    });
+  });
+
+  /* --------------------------------------------------------------- tabs */
+  const TABS = ["automations", "activity", "setup"];
+  function setTab(name, focus) {
+    state.tab = name;
+    try { sessionStorage.setItem("cdm:tab", name); } catch {}
+    for (const t of TABS) {
+      const tab = $("#tab-" + t), selected = t === name;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      // Panels show only once this account's data is here.
+      $("#panel-" + t).hidden = !selected || !state.ov;
+      if (selected && focus) tab.focus();
+    }
+    syncTabButtons();
+  }
+  /** Buttons that only make sense away from a tab (like "Open setup") hide on it, without redrawing the banner. */
+  const syncTabButtons = () => $$("[data-hide-on-tab]").forEach((el) => (el.hidden = el.dataset.hideOnTab === state.tab));
+  for (const t of TABS) $("#tab-" + t).addEventListener("click", () => setTab(t));
+  $("#tabs").addEventListener("keydown", (e) => {
+    const i = TABS.indexOf(state.tab);
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: TABS.length - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    setTab(TABS[(next + TABS.length) % TABS.length], true);
+  });
+  try { const t = sessionStorage.getItem("cdm:tab"); if (TABS.includes(t)) state.tab = t; } catch {}
+
+  /* ----------------------------------------------------------- overview */
+  async function loadOverview(quiet) {
+    if (!state.current) return;
+    const id = state.current;
+    try {
+      const ov = await api(acc("/overview", id));
+      if (id !== state.current) return;
+      const key = JSON.stringify(ov);
+      if (key === state.ovKey) {
+        // Nothing changed: only the relative times move on. Rebuilding would repeat the
+        // focused control to screen readers.
+        for (const t of $$("time[datetime]")) { const v = ago(Date.parse(t.dateTime)); if (t.textContent !== v) t.textContent = v; }
+        renderBanners();
+        return;
+      }
+      state.ovKey = key;
+      state.ov = ov;
+      render();
+    } catch (e) {
+      if (id !== state.current) return;
+      if (!state.ov) showLoadError(e.message);
+      else if (!quiet) toast(e.message);
+    }
+  }
+  const refresh = () => { state.ovKey = ""; return loadOverview(true); };
+
+  /** Background refreshes never run behind an open sheet or the connect form, where they'd pull focus away. */
+  const canRefresh = () => document.visibilityState === "visible" && state.current && state.ov && !document.querySelector("dialog[open]") && $("#connect").hidden;
+  setInterval(() => { if (canRefresh()) loadOverview(true); }, 15_000);
+  document.addEventListener("visibilitychange", () => { if (canRefresh()) loadOverview(true); });
+
+  /** Re-rendering lists must not throw away keyboard focus. */
+  function render() {
+    if (!state.ov || !$("#connect").hidden) return;
+    const key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+    $("#loading").hidden = true;
+    renderBanners();
+    renderRules();
+    renderActivity();
+    renderSetup();
+    setTab(state.tab, false);
+    if (key) {
+      const el = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
+      // preventScroll: a background refresh must not scroll the page back to the control.
+      if (el) el.focus({ preventScroll: true });
+      // The control went away (Resume now, Turn on, Retry): keep focus on the page.
+      else if (focusLost()) $("#tab-" + state.tab).focus({ preventScroll: true });
+    }
+  }
+
+  /* ------------------------------------------------------------ banners */
+  /**
+   * Banners are rebuilt only when what they say changes. A rebuilt "bad" banner is an
+   * alert and gets announced; an unchanged one only has its relative time updated.
+   */
+  function renderBanners() {
+    const { status: s } = state.ov;
+    const accId = state.current;
+    const items = [];
+    if (s.paused_until) {
+      const token = s.pause_kind === "token";
+      items.push({
+        id: "paused", tone: s.pause_kind === "blocked" || token ? "bad" : "warn", icon: "pause",
+        title: "Sending is paused", text: s.pause_reason || "",
+        meta: token ? null : `Picks up again ${ago(s.paused_until)}. Comments that arrive meanwhile wait in line.`,
+        action: token ? ["Connect again", () => showConnect(true)] : ["Resume now", (btn) => resume(btn, accId)],
+      });
+    } else if (s.token === "expired") {
+      items.push({ id: "token", tone: "bad", icon: "alert", title: "The access token stopped working", text: "Nothing can be sent until you connect the account again with a new token.", action: ["Connect again", () => showConnect(true)] });
+    }
+    if (s.subscribed === false) {
+      items.push({ id: "webhooks", tone: "bad", icon: "alert", title: "Webhooks are off", text: "Instagram isn't sending comments to this app, so nothing gets answered.", action: ["Turn on", (btn) => resubscribe(btn, accId)] });
+    }
+    if (!s.last_webhook_at && !s.paused_until && s.subscribed !== false && state.ov.rules.length) {
+      items.push({ id: "first", tone: "neutral", icon: "info", title: "Waiting for the first comment", text: "From a different Instagram account, comment one of your keywords on your post. It shows up under Setup within a few seconds.", action: ["Open setup", () => setTab("setup", true)], hideOn: "setup" });
+    }
+    const box = $("#banners");
+    // Only the title and text are the alert. The "picks up again in…" line changes every
+    // minute and sits outside it, so screen readers don't repeat the whole banner.
+    const build = (b) =>
+      h("div", { class: `banner ${b.tone}`, "data-banner": b.id, "data-sig": `${accId}|${b.tone}|${b.text}` },
+        icon(b.icon),
+        h("div", {},
+          h("div", { role: b.tone === "bad" ? "alert" : null }, h("h3", {}, b.title), h("p", { class: "small" }, b.text)),
+          b.meta ? h("p", { class: "small muted", "data-meta": "", "aria-live": "off" }, b.meta) : null),
+        b.action ? h("div", { class: "actions", "data-hide-on-tab": b.hideOn || null }, h("button", { class: "btn", type: "button", "data-key": "banner-" + b.id, onclick: (e) => b.action[1](e.currentTarget) }, b.action[0])) : null,
+      );
+    const sig = accId + "\n" + items.map((b) => `${b.id}|${b.tone}|${b.text}`).join("\n");
+    if (sig !== state.bannerSig) {
+      state.bannerSig = sig;
+      // Matched by id: only banners that are new or changed are built, so an unchanged
+      // alert is never inserted again (and announced again). The order is fixed, so kept
+      // banners never move.
+      const want = new Set(items.map((b) => b.id));
+      for (const el of [...box.children]) if (!want.has(el.dataset.banner)) el.remove();
+      let prev = null;
+      for (const b of items) {
+        let el = [...box.children].find((x) => x.dataset.banner === b.id);
+        if (el && el.dataset.sig !== `${accId}|${b.tone}|${b.text}`) { const n = build(b); el.replaceWith(n); el = n; }
+        else if (!el) { el = build(b); if (prev) prev.after(el); else box.prepend(el); }
+        prev = el;
+      }
+    }
+    for (const b of items) {
+      const m = b.meta && box.querySelector(`[data-banner="${b.id}"] [data-meta]`);
+      if (m && m.textContent !== b.meta) m.textContent = b.meta;
+    }
+    box.hidden = !items.length;
+    syncTabButtons();
+  }
+
+  async function resume(btn, accId) {
+    const s = state.ov.status;
+    if (s.pause_kind === "blocked") {
+      const ok = await confirmAction({ title: "Resume sending now?", text: "Meta restricted this account's messaging. Sending again too soon can make the restriction longer. Waiting out the pause is safer.", action: "Resume" });
+      if (!ok || accId !== state.current) return;
+    }
+    await busy(btn, async () => {
+      try { await api(acc("/resume", accId), "POST"); toast("Sending resumed"); await refresh(); } catch (e) { toast(e.message); }
+    });
+  }
+
+  async function resubscribe(btn, accId = state.current) {
+    await busy(btn, async () => {
+      try {
+        const r = await api(acc("/resubscribe", accId), "POST");
+        toast(r.ok ? "Webhooks are on" : `Couldn't turn webhooks on: ${r.detail || "unknown error"}`);
+        await refresh();
+      } catch (e) { toast(e.message); }
+    });
+  }
+
+  /* -------------------------------------------------------- automations */
+  const MODE_LABEL = { word: "whole word", contains: "contains", exact: "exactly", any: "any comment" };
+
+  function thumb(rule) {
+    const src = safeHttps(rule.media_thumb);
+    const fallback = () => h("span", { class: "thumb", "aria-hidden": "true" }, rule.media_id ? "Post" : "Any post");
+    if (!src) return fallback();
+    const img = h("img", { class: "thumb", src, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+    img.addEventListener("error", () => img.replaceWith(fallback()));
+    return img;
+  }
+
+  const queuedText = (u) => (u.queued_more ? `${u.queued}+` : String(u.queued));
+
+  function renderRules() {
+    const { rules, usage, limits } = state.ov;
+    const accId = state.current;
+    $("#usage").textContent = `${usage.dm_hour} of ${limits.dmPerHour} DMs sent this hour` + (usage.queued ? ` · ${queuedText(usage)} waiting to send` : "");
+    $("#rules-empty").hidden = rules.length > 0;
+    $("#new-rule").hidden = rules.length === 0; // the empty state has its own button
+    $("#rules").replaceChildren(...rules.map((r) => {
+      const st = r.stats;
+      const sw = h("input", { type: "checkbox", class: "switch", role: "switch", "aria-label": r.name, "data-key": "toggle-" + r.id });
+      sw.checked = r.active;
+      sw.addEventListener("change", async () => {
+        const want = sw.checked;
+        try { await api(acc(`/rules/${r.id}`, accId), "PATCH", { active: want }); toast(want ? `“${truncate(r.name, 30)}” is on` : `“${truncate(r.name, 30)}” is off`); await refresh(); }
+        catch (e) { sw.checked = !want; toast(e.message); }
+      });
+      const words = r.match_mode === "any"
+        ? [h("span", { class: "chip" }, "Any comment")]
+        : [...r.keywords.slice(0, 6).map((k) => h("span", { class: "chip" }, k)), r.keywords.length > 6 ? h("span", { class: "chip quiet" }, `+${r.keywords.length - 6}`) : null, h("span", { class: "chip quiet" }, MODE_LABEL[r.match_mode])];
+      const stats = [plural(st.matched, "comment", "comments"), plural(st.dms, "DM sent", "DMs sent")];
+      if (r.track_clicks) stats.push(plural(st.clicks, "link open", "link opens"));
+      if (st.failed) stats.push(`${st.failed} failed`);
+      return h("li", {},
+        h("article", { class: "card rule" + (r.active ? "" : " off"), "aria-label": r.name },
+          thumb(r),
+          h("div", { class: "rule-main" },
+            h("div", { class: "rule-title" }, h("h3", {}, r.name), r.active ? null : h("span", { class: "status" }, "Off")),
+            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : ""),
+            h("div", { class: "chips" }, words),
+            h("p", { class: "stats" }, stats.join(" · ")),
+          ),
+          h("div", { class: "rule-actions" },
+            h("label", { class: "switch-hit" }, sw),
+            h("button", { class: "btn", type: "button", "data-key": "edit-" + r.id, onclick: (e) => openEditor(r, e.currentTarget) }, "Edit"),
+          ),
+        ));
+    }));
+  }
+  $("#new-rule").addEventListener("click", (e) => openEditor(null, e.currentTarget));
+  $("#new-rule-empty").addEventListener("click", (e) => openEditor(null, e.currentTarget));
+
+  /* ----------------------------------------------------------- activity */
+  const STATUS = {
+    sent: ["Sent", "ok", "check"], queued: ["Waiting", "", "clock"], sending: ["Sending", "", "clock"],
+    skipped: ["Skipped", "", "minus"], failed: ["Failed", "bad", "alert"],
+  };
+  const badge = (status) => { const [label, tone, ic] = STATUS[status] || [status, "", "minus"]; return h("span", { class: "status " + tone }, icon(ic), label); };
+  function publicLine(p) {
+    if (!p) return null;
+    if (p === "sent") return "Public reply posted.";
+    const [kind, ...rest] = p.split(": ");
+    const why = rest.join(": ");
+    return kind === "skipped" ? `Public reply skipped: ${why}.` : `Public reply failed: ${why}`;
+  }
+
+  function renderActivity() {
+    const items = state.ov.activity;
+    const accId = state.current;
+    $("#activity-empty").hidden = items.length > 0;
+    $("#activity").parentElement.hidden = !items.length;
+    $("#activity").replaceChildren(...items.map((a) => {
+      const canRetry = a.kind === "comment" && a.status === "failed" && Date.now() - a.at < 6.5 * 86400_000;
+      return h("li", { class: "act" },
+        h("div", {},
+          h("p", {}, h("span", { class: "act-who" }, a.kind === "tap" ? "Button tap" : a.username ? "@" + a.username : "Someone"), " ", when(a.at)),
+          a.text ? h("p", { class: "act-text" }, `“${a.text}”`) : null,
+          h("p", { class: "small muted" }, a.rule ? (a.kind === "tap" ? `Asked for the link from “${a.rule}”` : `Matched “${a.rule}”`) : "Its automation was deleted."),
+          a.detail ? h("p", { class: "small muted" }, a.detail) : null,
+          a.public_status ? h("p", { class: "small muted" }, publicLine(a.public_status)) : null,
+        ),
+        h("div", { class: "act-side" },
+          badge(a.status),
+          canRetry ? h("button", { class: "btn plain", type: "button", "data-key": "retry-" + a.id, onclick: (e) => retry(a, e.currentTarget, accId) }, "Retry") : null,
+        ));
+    }));
+  }
+
+  async function retry(a, btn, accId) {
+    await busy(btn, async () => {
+      try {
+        const r = await api(acc(`/events/${encodeURIComponent(a.id)}/retry`, accId), "POST");
+        toast(r.ok ? "Queued to send again" : "This one can't be retried. It's older than 7 days.");
+        await refresh();
+      } catch (e) { toast(e.message); }
+    });
+  }
+
+  /* -------------------------------------------------------------- setup */
+  function checkRow(tone, title, text, action) {
+    const ic = { ok: "check", warn: "alert", bad: "alert" }[tone] || "info";
+    return h("li", { class: "check " + tone },
+      icon(ic),
+      h("div", {}, h("h3", {}, title), h("p", { class: "small muted" }, text)),
+      action ? h("button", { class: "btn", type: "button", "data-key": "check-" + title, onclick: (e) => action[1](e.currentTarget) }, action[0]) : h("span"),
+    );
+  }
+
+  function renderSetup() {
+    const ov = state.ov, s = ov.status, a = ov.account;
+    const accId = state.current;
+    const resub = (btn) => resubscribe(btn, accId);
+    const rows = [];
+    // Relative times are <time> elements, so they move on without the list being rebuilt.
+    const checked = s.checked_at ? [" Checked ", when(s.checked_at), "."] : [];
+    if (s.token === "ok") rows.push(checkRow("ok", "Access token", ["Works.", ...checked]));
+    else if (s.token === "expired") rows.push(checkRow("bad", "Access token", "Expired or revoked. Connect the account again with a new token.", ["Connect again", () => showConnect(true)]));
+    else if (s.token === "error") rows.push(checkRow("warn", "Access token", `Couldn't check it: ${s.token_detail || "unknown error"}.`));
+    else rows.push(checkRow("", "Access token", "Not checked yet. Select Check now."));
+
+    if (s.subscribed === true) rows.push(checkRow("ok", "Webhooks", "On for comments, messages and button taps."));
+    else if (s.subscribed === false) rows.push(checkRow("bad", "Webhooks", `Off. ${s.subscription_detail || "Instagram isn't sending comments to this app."}`, ["Turn on", resub]));
+    else rows.push(checkRow("", "Webhooks", "Not checked yet. Select Check now."));
+
+    if (s.last_comment_at) rows.push(checkRow("ok", "Comments arriving", ["The last one came in ", when(s.last_comment_at), "."]));
+    else rows.push(checkRow("", "Comments arriving", "None yet. From a different account, comment a keyword on one of your posts. Comments from your own account are ignored."));
+
+    if (ov.rules.some((r) => r.flow === "opener")) {
+      if (s.last_tap_at) rows.push(checkRow("ok", "Button taps arriving", ["The last one came in ", when(s.last_tap_at), "."]));
+      else rows.push(checkRow("", "Button taps arriving", "None yet. Tap the button in a test DM to check that taps come through."));
+    }
+
+    if (a.mode === "instagram") rows.push(checkRow("ok", "How DMs are sent", "Through Instagram login."));
+    else if (a.dm_route === "page") rows.push(checkRow("ok", "How DMs are sent", "Through your linked Facebook Page. If Meta refuses that route, DMs switch to the Instagram account on their own."));
+    else rows.push(checkRow("ok", "How DMs are sent", "Through the Instagram account."));
+
+    if (s.other_apps && s.other_apps.length) rows.push(checkRow("warn", "Other tools", `Also connected: ${s.other_apps.join(", ")}. If one of them answers comments too, people get two DMs. Turn it off there.`));
+    if (a.mode === "instagram") {
+      rows.push(checkRow("ok", "Token renewal", s.token_expires_at
+        ? ["Renews on its own. The current token expires ", when(s.token_expires_at), "."]
+        : "Renews on its own, starting a day after you connected it."));
+    }
+    $("#checklist").replaceChildren(...rows);
+
+    $("#webhook-url").textContent = location.origin + "/webhook";
+
+    const hooks = ov.webhooks;
+    $("#hooks").replaceChildren(...(hooks.length ? hooks.map((w) =>
+      h("li", { class: "hook" },
+        h("div", {},
+          h("p", {}, h("strong", {}, w.kind === "tap" ? "Button tap" : w.who ? "@" + w.who : "Comment"), w.text ? ` “${truncate(w.text, 120)}”` : ""),
+          h("p", { class: "small muted" }, w.outcome),
+        ),
+        when(w.at),
+      )) : [h("li", { class: "muted small" }, "Nothing received yet.")]));
+
+    const { usage: u, limits: l } = ov;
+    $("#limits").replaceChildren(
+      h("li", { class: "hook" }, h("span", {}, "DMs this hour"), h("span", {}, `${u.dm_hour} of ${l.dmPerHour}`)),
+      h("li", { class: "hook" }, h("span", {}, "Public replies this hour"), h("span", {}, `${u.public_hour} of ${l.publicPerHour}`)),
+      h("li", { class: "hook" }, h("span", {}, "Public replies today"), h("span", {}, `${u.public_day} of ${l.publicPerDay}`)),
+      h("li", { class: "hook" }, h("span", {}, "Waiting to send"), h("span", {}, queuedText(u))),
+    );
+
+    $("#account-name").textContent = "@" + (a.username || "");
+    $("#account-meta").replaceChildren(a.mode === "instagram" ? "Instagram login" : "Facebook login", ...(a.connected_at ? [" · Connected ", when(a.connected_at)] : []));
+    $("#disconnect").textContent = `Disconnect @${a.username || ""}`;
+  }
+
+  $("#check-now").addEventListener("click", (e) => busy(e.currentTarget, async () => {
+    try { await api(acc("/health"), "POST"); toast("Checked just now"); await refresh(); } catch (ex) { toast(ex.message); }
+  }));
+  $("#resubscribe").addEventListener("click", (e) => resubscribe(e.currentTarget, state.current));
+  $("#copy-webhook").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("#webhook-url").textContent); toast("Webhook address copied"); }
+    catch { toast("Couldn't copy. Select the address and copy it yourself."); }
+  });
+  $("#test-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const out = $("#test-result"), text = $("#test-text").value.trim(), accId = state.current;
+    if (!text) { out.replaceChildren("Type a comment to test."); return; }
+    try {
+      const r = await api(acc("/test", accId), "POST", { text });
+      if (accId !== state.current) return; // the account changed while we waited
+      out.replaceChildren(...(r.rule
+        ? [h("span", { class: "status ok" }, icon("check"), "Match"), ` Would send “${r.rule.name}”` + (!r.rule.pinned ? "." : r.rule.post ? ` for a comment on its post, “${truncate(r.rule.post, 60)}”.` : " for a comment on its post.")]
+        : [h("span", { class: "status" }, icon("minus"), "No match"), " No automation answers this comment."]));
+    } catch (ex) { if (accId === state.current) out.replaceChildren(ex.message); }
+  });
+  $("#disconnect").addEventListener("click", async (e) => {
+    // Read the button and the account before anything is awaited: currentTarget is gone afterwards.
+    const btn = e.currentTarget, accId = state.current, a = currentAccount();
+    const ok = await confirmAction({ title: `Disconnect @${a ? a.username : ""}?`, text: "Its automations and history are deleted from this app. Your posts and messages on Instagram stay. This can't be undone.", action: "Disconnect" });
+    if (!ok || accId !== state.current) return;
+    await busy(btn, async () => {
+      try {
+        const r = await api(acc("", accId), "DELETE");
+        toast(r.unsubscribed ? "Account disconnected" : "Account disconnected. Meta may keep sending its comments here for a while; they're ignored.");
+        try { localStorage.removeItem("cdm:account"); } catch {}
+        await loadAccounts();
+        // The button was on the account that's gone. With accounts left, start from the picker.
+        if (state.current && focusLost()) $("#account-select").focus();
+      } catch (ex) { toast(ex.message); }
+    });
+  });
+
+  /* ------------------------------------------------------------- editor */
+  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "" };
+  const F = (id) => $("#f-" + id);
+  const radio = (name) => { const r = $(`#editor input[name="${name}"]:checked`); return r ? r.value : null; };
+  const setRadio = (name, value) => { const r = $(`#editor input[name="${name}"][value="${value}"]`); if (r) r.checked = true; };
+  const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public" };
+
+  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true };
+
+  /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
+  const keyOf = (el) => (!el ? null : el.dataset && el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : el.id ? "#" + CSS.escape(el.id) : null);
+
+  function openEditor(rule, trigger) {
+    const r = rule || NEW_RULE;
+    ed.rule = rule; ed.account = state.current; ed.triggerKey = keyOf(trigger);
+    ed.keywords = [...r.keywords];
+    ed.media = r.media_id ? { id: r.media_id, permalink: r.media_permalink, thumb: r.media_thumb, caption: r.media_caption } : null;
+    $("#editor-title").textContent = rule ? "Edit automation" : "New automation";
+    F("name").value = r.name;
+    F("keyword").value = "";
+    F("opener_text").value = r.opener_text || "";
+    F("opener_button").value = r.opener_button || "";
+    F("link_text").value = r.link_text;
+    F("link_button").value = r.link_button;
+    F("link_url").value = r.link_url;
+    F("public").value = r.public_replies.join("\n");
+    F("active").checked = r.active;
+    F("once_per_user").checked = r.once_per_user;
+    F("track_clicks").checked = r.track_clicks;
+    setRadio("scope", r.media_id ? "one" : "any");
+    setRadio("match_mode", r.match_mode);
+    setRadio("flow", r.flow);
+    $("#editor-foot").hidden = !rule;
+    clearErrors();
+    renderChips();
+    sync();
+    publicCheck();
+    ed.snapshot = JSON.stringify(collect());
+    $(".sheet-body").scrollTop = 0;
+    $("#editor").showModal();
+    if (!rule) F("name").focus(); else $("#editor-cancel").focus();
+  }
+
+  function collect() {
+    const scope = radio("scope");
+    const pending = F("keyword").value.trim();
+    const media = scope === "one" ? ed.media : null;
+    return {
+      name: F("name").value,
+      active: F("active").checked,
+      media_id: media ? media.id : null,
+      media_permalink: media ? media.permalink : null,
+      media_thumb: media ? media.thumb : null,
+      media_caption: media ? media.caption : null,
+      match_mode: radio("match_mode"),
+      keywords: pending && !ed.keywords.some((k) => k.toLowerCase() === pending.toLowerCase()) ? [...ed.keywords, pending] : [...ed.keywords],
+      public_replies: F("public").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      flow: radio("flow"),
+      opener_text: F("opener_text").value,
+      opener_button: F("opener_button").value,
+      link_text: F("link_text").value,
+      link_url: F("link_url").value.trim(),
+      link_button: F("link_button").value,
+      track_clicks: F("track_clicks").checked,
+      once_per_user: F("once_per_user").checked,
+    };
+  }
+
+  const dirty = () => JSON.stringify(collect()) !== ed.snapshot;
+
+  async function closeEditor(force) {
+    if (!force && dirty()) {
+      const ok = await confirmAction({ title: "Discard your changes?", text: "What you changed in this automation won't be saved.", action: "Discard" });
+      if (!ok) return;
+    }
+    $("#editor").close();
+  }
+  $("#editor-cancel").addEventListener("click", () => closeEditor(false));
+  $("#editor").addEventListener("cancel", (e) => { e.preventDefault(); closeEditor(false); });
+  function focusAfterEditor() {
+    const visible = (el) => el && !el.hidden && el.offsetParent !== null;
+    const el = [ed.triggerKey && $(ed.triggerKey), $("#new-rule"), $("#new-rule-empty")].find(visible);
+    if (el) el.focus();
+  }
+  /** Focus is on nothing, or on something a refresh just hid (offsetParent is null for display: none). */
+  const focusLost = () => { const a = document.activeElement; return !a || a === document.body || a.offsetParent === null; };
+  $("#editor").addEventListener("close", focusAfterEditor);
+
+  /** Show and hide the parts that depend on the segmented choices. */
+  function sync() {
+    const one = radio("scope") === "one", any = radio("match_mode") === "any", opener = radio("flow") === "opener";
+    $("#media-picker").hidden = !one;
+    if (one) loadMedia(false);
+    $("#keyword-field").hidden = any;
+    $("#match-help").textContent = {
+      word: "Matches the word on its own, so LINK matches “link please” but not “linkedin”.",
+      contains: "Matches the word anywhere, even inside other words.",
+      exact: "Matches only when the comment is just the keyword.",
+      any: "Every comment on the chosen post gets a DM, whatever it says. Works only with one post picked.",
+    }[radio("match_mode")];
+    $("#opener-fields").hidden = !opener;
+    $("#link-text-label").textContent = opener ? "Message after they tap" : "Message";
+    $("#link-text-help").textContent = opener
+      ? "Sent after they tap the button. Type {link} where the link should appear in the text."
+      : "Type {link} where the link should appear in the text, for people reading on instagram.com.";
+    $("#link-button-help").textContent = opener
+      ? "Buttons show in the Instagram app. People on instagram.com can't tap the first button, so they don't get this message."
+      : "Buttons show in the Instagram app, not on instagram.com. To reach people on the web too, add {link} to the message.";
+    $("#flow-help").textContent = opener
+      ? "They get a message with a button first. Tapping it starts the conversation, then the link arrives. On instagram.com the button doesn't show, so people reading there can't ask for the link."
+      : "They get the message and the link button right away.";
+    counters();
+    preview();
+  }
+  $$('#editor input[type=radio]').forEach((r) => r.addEventListener("change", () => { clearError(r.name === "scope" ? "media_id" : r.name); sync(); }));
+
+  function counters() {
+    for (const c of $$("#editor .counter[data-for]")) {
+      const input = $("#" + c.dataset.for), max = Number(input.maxLength), n = input.value.length;
+      c.textContent = max <= 20 || n > max - 100 ? `${n}/${max}` : "";
+    }
+  }
+
+  ["name", "opener_text", "opener_button", "link_text", "link_button", "link_url"].forEach((id) =>
+    F(id).addEventListener("input", () => { clearError(id); counters(); preview(); }));
+  // Counting opens changes the link the message shows.
+  F("track_clicks").addEventListener("change", preview);
+
+  /** Public replies: say as you type when there are too many or one is too long, instead of dropping them on save. */
+  function publicCheck() {
+    const lines = F("public").value.split("\n").map((x) => x.trim()).filter(Boolean);
+    $("#public-count").textContent = lines.length ? `${lines.length} of 10` : "";
+    const long = lines.findIndex((x) => x.length > 300);
+    const msg = lines.length > 10 ? `Use up to 10 replies. There are ${lines.length}.` : long >= 0 ? `Reply ${long + 1} is ${lines[long].length} characters. Keep each one to 300 or fewer.` : "";
+    const err = $("#err-public_replies");
+    err.textContent = msg;
+    err.hidden = !msg;
+    if (msg) F("public").setAttribute("aria-invalid", "true"); else F("public").removeAttribute("aria-invalid");
+  }
+  F("public").addEventListener("input", () => { publicCheck(); preview(); });
+
+  /* keywords as chips */
+  function renderChips() {
+    $("#chips").replaceChildren(...ed.keywords.map((k, i) =>
+      h("span", { class: "chip", role: "listitem" }, k,
+        h("button", { type: "button", "aria-label": `Remove ${k}`, onclick: () => { ed.keywords.splice(i, 1); renderChips(); preview(); F("keyword").focus(); } }, icon("x")))));
+  }
+  function addKeywords(raw) {
+    let added = false;
+    for (const part of String(raw).split(/[,\n]/)) {
+      const k = part.trim().slice(0, 60);
+      if (!k || ed.keywords.some((x) => x.toLowerCase() === k.toLowerCase())) continue;
+      if (ed.keywords.length >= 20) { showErrors({ keywords: "Up to 20 keywords per automation." }, false); break; }
+      ed.keywords.push(k);
+      added = true;
+    }
+    if (added) { clearError("keywords"); renderChips(); preview(); }
+  }
+  F("keyword").addEventListener("keydown", (e) => {
+    const input = e.currentTarget;
+    if ((e.key === "Enter" || e.key === ",") && !e.isComposing) {
+      e.preventDefault();
+      addKeywords(input.value);
+      input.value = "";
+    } else if (e.key === "Backspace" && !input.value && ed.keywords.length) {
+      ed.keywords.pop();
+      renderChips();
+      preview();
+    }
+  });
+  F("keyword").addEventListener("paste", (e) => {
+    const text = e.clipboardData && e.clipboardData.getData("text");
+    if (text && /[,\n]/.test(text)) { e.preventDefault(); addKeywords(text); }
+  });
+  F("keyword").addEventListener("input", () => { clearError("keywords"); preview(); });
+  $("#chip-input").addEventListener("click", (e) => { if (e.target === e.currentTarget || e.target.id === "chips") F("keyword").focus(); });
+
+  /* post picker */
+  async function loadMedia(force) {
+    if (state.media && state.mediaFor === state.current && !force) return renderMedia();
+    $("#media-status").textContent = "Loading your posts…";
+    const id = state.current;
+    try {
+      const r = await api(acc("/media" + (force ? "?refresh=1" : "")));
+      if (id !== state.current) return;
+      state.media = r.items || []; state.mediaError = r.error || null; state.mediaFor = id;
+    } catch (e) {
+      if (id !== state.current) return; // the account changed while we waited
+      state.media = state.media || []; state.mediaError = e.message;
+    }
+    renderMedia();
+  }
+  function renderMedia() {
+    const items = [...(state.media || [])];
+    if (ed.media && !items.some((m) => m.id === ed.media.id)) items.unshift({ id: ed.media.id, thumb: ed.media.thumb, caption: ed.media.caption, permalink: ed.media.permalink, type: null });
+    $("#media-status").textContent = state.mediaError ? `Couldn't load your posts: ${state.mediaError}` : items.length ? `${plural(items.length, "recent post", "recent posts")}` : "No posts found on this account.";
+    $("#media-grid").replaceChildren(...items.map((m) => {
+      const selected = !!ed.media && ed.media.id === m.id;
+      const kind = m.type === "REELS" ? "Reel" : m.type === "STORY" ? "Story" : "Post";
+      const src = safeHttps(m.thumb);
+      const date = m.timestamp ? new Date(m.timestamp).toLocaleDateString() : "";
+      const btn = h("button", {
+        type: "button", "aria-pressed": String(selected),
+        "aria-label": `${kind}${date ? " from " + date : ""}: ${m.caption ? truncate(m.caption, 80) : "no caption"}`,
+        onclick: () => {
+          ed.media = { id: m.id, permalink: safeHttps(m.permalink), thumb: src, caption: m.caption ? String(m.caption).slice(0, 300) : null };
+          clearError("media_id");
+          renderMedia();
+          preview();
+          const again = $(`#media-grid [data-id="${CSS.escape(m.id)}"]`);
+          if (again) again.focus();
+        },
+      });
+      btn.dataset.id = m.id;
+      if (src) {
+        const img = h("img", { src, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+        img.addEventListener("error", () => img.remove());
+        btn.append(img);
+      } else btn.append(h("span", {}, truncate(m.caption || kind, 40)));
+      btn.append(h("span", { class: "kind", "aria-hidden": "true" }, kind), h("span", { class: "tick", "aria-hidden": "true" }, icon("check")));
+      return btn;
+    }));
+  }
+  $("#media-refresh").addEventListener("click", (e) => busy(e.currentTarget, () => loadMedia(true)));
+
+  /* live preview */
+  function bubbleText(value, placeholder) {
+    return value.trim() ? h("p", {}, value) : h("p", { class: "pv-empty" }, placeholder);
+  }
+  function card(text, placeholder, button, buttonPlaceholder) {
+    return h("div", { class: "pv-card" }, bubbleText(text, placeholder), h("div", { class: "pv-btn" }, button.trim() || buttonPlaceholder));
+  }
+  function preview() {
+    const v = collect();
+    $("#pv-comment").textContent = v.match_mode === "any" ? "Love this!" : (v.keywords[0] || "LINK");
+    $("#pv-reply").hidden = !v.public_replies.length;
+    $("#pv-reply-text").textContent = v.public_replies[0] || "";
+    const thread = [h("p", { class: "pv-note" }, "In their DMs")];
+    if (v.flow === "opener") {
+      thread.push(card(v.opener_text, "Your first message", v.opener_button, "Send me the link"));
+      thread.push(h("div", { class: "pv-me" }, v.opener_button.trim() || "Send me the link"));
+    }
+    // {link} shows as it will in the DM: a counted link is this app's short address.
+    const shown = v.track_clicks ? `${location.origin}/l/…` : v.link_url.trim() || "https://…";
+    thread.push(card(v.link_text.replaceAll("{link}", () => shown), "Your message", v.link_button, "Open link"));
+    if (v.public_replies.length > 1) thread.push(h("p", { class: "pv-note" }, `Public reply picked from ${v.public_replies.length} options`));
+    $("#pv-thread").replaceChildren(...thread);
+  }
+
+  /* errors */
+  function clearError(key) {
+    const el = $("#err-" + key);
+    if (el) { el.hidden = true; el.textContent = ""; }
+    const inp = FIELD_INPUT[key] && $("#" + FIELD_INPUT[key]);
+    if (inp) inp.removeAttribute("aria-invalid");
+  }
+  function clearErrors() {
+    $$("#editor .error-text").forEach((el) => { el.hidden = true; el.textContent = ""; });
+    $$("#editor [aria-invalid]").forEach((el) => el.removeAttribute("aria-invalid"));
+    $("#form-error").hidden = true;
+  }
+  function showErrors(errs, focus = true) {
+    for (const [k, msg] of Object.entries(errs)) {
+      const el = $("#err-" + k);
+      if (el) { el.textContent = msg; el.hidden = false; }
+      const inp = FIELD_INPUT[k] && $("#" + FIELD_INPUT[k]);
+      if (inp) inp.setAttribute("aria-invalid", "true");
+    }
+    // The first problem on screen, top to bottom, whatever order the server listed them in.
+    const first = $$("#editor [aria-invalid=true], #editor .error-text[tabindex]:not([hidden])")[0];
+    if (focus && first) {
+      first.focus({ preventScroll: true });
+      first.scrollIntoView({ block: "center", behavior: reduceMotion.matches ? "auto" : "smooth" });
+    }
+  }
+
+  $("#editor-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    clearErrors();
+    publicCheck();
+    const body = collect();
+    if (radio("scope") === "one" && !ed.media) return showErrors({ media_id: "Pick a post, or choose Any post." });
+    if (!$("#err-public_replies").hidden) return showErrors({});
+    await busy($("#save-rule"), async () => {
+      try {
+        if (ed.rule) await api(acc(`/rules/${ed.rule.id}`, ed.account), "PUT", body);
+        else await api(acc("/rules", ed.account), "POST", body);
+        ed.snapshot = JSON.stringify(collect());
+        await closeEditor(true);
+        toast(ed.rule ? "Automation saved" : "Automation created");
+        await refresh();
+        // The first automation hides the empty state's button that had focus: move to the list's.
+        if (focusLost()) focusAfterEditor();
+      } catch (ex) {
+        if (ex.status === 422 && ex.data && ex.data.errors) showErrors(ex.data.errors);
+        else { const fe = $("#form-error"); fe.textContent = ex.message; fe.hidden = false; }
+      }
+    });
+  });
+
+  $("#delete-rule").addEventListener("click", async (e) => {
+    // Read the button before anything is awaited: currentTarget is gone afterwards.
+    const btn = e.currentTarget, rule = ed.rule, accId = ed.account;
+    if (!rule) return;
+    const ok = await confirmAction({ title: `Delete “${truncate(rule.name, 40)}”?`, text: "It stops answering comments right away, and its counts are lost. This can't be undone.", action: "Delete" });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        await api(acc(`/rules/${rule.id}`, accId), "DELETE");
+        ed.triggerKey = null;
+        await closeEditor(true);
+        toast("Automation deleted");
+        await refresh();
+        // If that was the last one, the list's button is gone: land on the empty state's.
+        if (focusLost()) focusAfterEditor();
+      } catch (ex) { const fe = $("#form-error"); fe.textContent = ex.message; fe.hidden = false; }
+    });
+  });
+
+  /* --------------------------------------------------------------- start */
+  loadAccounts().catch((e) => showLoadError(e.message));
+})();
+</script>
+</body>
+</html>

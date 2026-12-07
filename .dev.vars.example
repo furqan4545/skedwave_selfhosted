@@ -1,0 +1,11 @@
+# Copy to .dev.vars for `npm run dev`. Never commit .dev.vars.
+META_APP_SECRET=
+META_VERIFY_TOKEN=
+ADMIN_PASSWORD=
+# openssl rand -base64 32
+ENCRYPTION_KEY=
+# Optional
+META_APP_ID=
+IG_APP_SECRET=
+# Point at a fake Graph API for local previews (leave unset for real use)
+# GRAPH_BASE_OVERRIDE=http://127.0.0.1:8789
