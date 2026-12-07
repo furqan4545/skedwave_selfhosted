@@ -10,6 +10,7 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 - Followers and non-followers both get it. Non-followers find it in Message Requests.
 - **Ask first:** the DM shows a button first, and the link arrives when they tap it.
 - Optional public reply under the comment, picked at random from the replies you write.
+- **Reuse:** copy an automation for a new video. The messages, buttons and replies come along. Pick the new post, change the keyword and link, and save. It's on right away.
 - Once per person (can be turned off per automation), link-open counts, and an Activity log.
 - Slows down or pauses on its own when Meta says so.
 - Your access token stays in your Cloudflare account, encrypted.

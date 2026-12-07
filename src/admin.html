@@ -85,6 +85,7 @@ img.thumb { padding: 0; }
 .chip.quiet { background: var(--fill); color: var(--secondary); }
 .stats { margin-top: 0.5rem; font-size: 0.875rem; color: var(--secondary); font-variant-numeric: tabular-nums; }
 .rule-actions { display: flex; align-items: center; gap: 0.25rem; }
+.rule-buttons { display: flex; align-items: center; gap: 0.5rem; }
 @media (max-width: 34rem) {
   .rule { grid-template-columns: auto minmax(0, 1fr); }
   .rule-actions { grid-column: 1 / -1; justify-content: space-between; border-top: 1px solid var(--separator); padding-top: 0.5rem; }
@@ -1028,7 +1029,10 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
           ),
           h("div", { class: "rule-actions" },
             h("label", { class: "switch-hit" }, sw),
-            h("button", { class: "btn", type: "button", "data-key": "edit-" + r.id, onclick: (e) => openEditor(r, e.currentTarget) }, "Edit"),
+            h("div", { class: "rule-buttons" },
+              h("button", { class: "btn", type: "button", "data-key": "reuse-" + r.id, onclick: (e) => openEditor(r, e.currentTarget, { reuse: true }) }, "Reuse"),
+              h("button", { class: "btn", type: "button", "data-key": "edit-" + r.id, onclick: (e) => openEditor(r, e.currentTarget) }, "Edit"),
+            ),
           ),
         ));
     }));
@@ -1202,12 +1206,18 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
   /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
   const keyOf = (el) => (!el ? null : el.dataset && el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : el.id ? "#" + CSS.escape(el.id) : null);
 
-  function openEditor(rule, trigger) {
-    const r = rule || NEW_RULE;
-    ed.rule = rule; ed.account = state.current; ed.triggerKey = keyOf(trigger);
+  /**
+   * `reuse`: start a new automation from a copy of `rule`. Messages, buttons, keywords, link
+   * and replies come along; the post doesn't. It always starts on One post with nothing picked:
+   * reuse is for a new video, and a copy left on Any post with the same keyword would never
+   * fire, because the older automation answers first. It starts on.
+   */
+  function openEditor(rule, trigger, { reuse = false } = {}) {
+    const r = !rule ? NEW_RULE : reuse ? { ...rule, name: `${rule.name.slice(0, 75)} copy`, active: true, media_id: null } : rule;
+    ed.rule = reuse ? null : rule; ed.account = state.current; ed.triggerKey = keyOf(trigger);
     ed.keywords = [...r.keywords];
     ed.media = r.media_id ? { id: r.media_id, permalink: r.media_permalink, thumb: r.media_thumb, caption: r.media_caption } : null;
-    $("#editor-title").textContent = rule ? "Edit automation" : "New automation";
+    $("#editor-title").textContent = reuse ? "Reuse automation" : rule ? "Edit automation" : "New automation";
     F("name").value = r.name;
     F("keyword").value = "";
     F("opener_text").value = r.opener_text || "";
@@ -1219,10 +1229,10 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     F("active").checked = r.active;
     F("once_per_user").checked = r.once_per_user;
     F("track_clicks").checked = r.track_clicks;
-    setRadio("scope", r.media_id ? "one" : "any");
+    setRadio("scope", r.media_id || reuse ? "one" : "any");
     setRadio("match_mode", r.match_mode);
     setRadio("flow", r.flow);
-    $("#editor-foot").hidden = !rule;
+    $("#editor-foot").hidden = !ed.rule;
     clearErrors();
     renderChips();
     sync();
@@ -1230,7 +1240,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     ed.snapshot = JSON.stringify(collect());
     $(".sheet-body").scrollTop = 0;
     $("#editor").showModal();
-    if (!rule) F("name").focus(); else $("#editor-cancel").focus();
+    if (!ed.rule) F("name").focus(); else $("#editor-cancel").focus();
   }
 
   function collect() {
