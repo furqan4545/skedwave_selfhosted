@@ -20,6 +20,8 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
+/** "dm": a first DM, a private reply to a comment (Meta caps these per hour). "msg": a message in a conversation the person opened, like the link after a tap. */
+type SendKind = "dm" | "msg" | "public";
 const MAX_ITEMS_PER_RUN = 100;         // rows looked at per alarm run (sends and cheap skips)
 const SUBREQUESTS_PER_RUN = 45;        // Workers Free allows 50 outbound calls per invocation
 const CALLS_PER_ITEM = 5;              // worst case for one comment: Page route, account route, plain-text retry, public reply
@@ -178,7 +180,7 @@ export class AccountDO extends DurableObject<Env> {
    * against the daily read quota during a burst. Lost on eviction, which only means one recount.
    */
   private dmCount: { at: number; n: number } | null = null;
-  /** While the hourly budget is full: when its next slot frees. Nothing can be sent before then. */
+  /** While the hourly budget is full: when its next slot frees. No comment's DM can go out before then (a tap's link can). */
   private slotFreeAt = 0;
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
   private watchingUntil = 0;
@@ -314,7 +316,7 @@ export class AccountDO extends DurableObject<Env> {
     if (now - this.num(key) > TOUCH_EVERY) this.setKv(key, now);
   }
 
-  private countSends(kind: "dm" | "public", since: number): number {
+  private countSends(kind: SendKind, since: number): number {
     return this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM sends WHERE kind = ? AND created_at > ?`, kind, since).one().n;
   }
 
@@ -323,7 +325,7 @@ export class AccountDO extends DurableObject<Env> {
    * a Page-route refusal that is followed by the account route is stored as "route", so
    * it never counts towards the permission pause.
    */
-  private logSend(kind: "dm" | "public", r: GraphResult<unknown>, err?: string) {
+  private logSend(kind: SendKind, r: GraphResult<unknown>, err?: string) {
     // A call that certainly never left the Worker doesn't use Meta's budget. A timeout
     // does: Meta may well have done it.
     if (!r.ok && r.error.local) return;
@@ -341,9 +343,21 @@ export class AccountDO extends DurableObject<Env> {
     return this.sql.exec(`SELECT 1 FROM served WHERE rule_id = ? AND user_id = ?`, ruleId, userId).toArray().length > 0;
   }
 
-  /** DMs sent in the last hour. Recounted at most once a minute unless `fresh`; between recounts it can only be too high, never too low. */
-  private dmUsed(now: number, fresh = false): number {
-    if (fresh || !this.dmCount || now - this.dmCount.at > MINUTE) this.dmCount = { at: now, n: this.countSends("dm", now - HOUR) };
+  /**
+   * DMs sent in the last hour. Counted in full once; after that each send adds one (logSend)
+   * and the sends that have aged past the hour since the last look are taken off. That only
+   * reads those few rows, so a full hour doesn't mean rereading the whole hour before every send.
+   */
+  private dmUsed(now: number): number {
+    if (!this.dmCount) {
+      this.dmCount = { at: now, n: this.countSends("dm", now - HOUR) };
+    } else if (now > this.dmCount.at) {
+      const aged = this.sql.exec<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM sends WHERE kind = 'dm' AND created_at > ? AND created_at <= ?`,
+        this.dmCount.at - HOUR, now - HOUR,
+      ).one().n;
+      this.dmCount = { at: now, n: Math.max(0, this.dmCount.n - aged) };
+    }
     return this.dmCount.n;
   }
 
@@ -351,15 +365,13 @@ export class AccountDO extends DurableObject<Env> {
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
     const limit = limitsFrom(this.env).dmPerHour;
-    if (this.dmUsed(now) < limit) return now;
-    // The cached count may include sends that have since aged out: check for real.
-    const used = this.dmUsed(now, true);
+    const used = this.dmUsed(now);
     if (used < limit) return now;
     const row = this.sql.exec<{ created_at: number }>(
       `SELECT created_at FROM sends WHERE kind = 'dm' AND created_at > ? ORDER BY created_at LIMIT 1 OFFSET ?`,
       now - HOUR, used - limit,
     ).toArray()[0];
-    // Nothing can be sent before then, so the answer holds until it passes.
+    // No comment's DM can go out before then, so the answer holds until it passes.
     this.slotFreeAt = (row?.created_at ?? now) + HOUR + 1000;
     return this.slotFreeAt;
   }
@@ -374,6 +386,22 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /**
+   * When the next send can happen, or null with nothing queued. A tap's link only waits for
+   * a pause: it isn't a first DM, so the hourly limit doesn't hold it back. Comments also
+   * wait for room in the hourly limit.
+   */
+  private nextRun(now: number): number | null {
+    const min = (table: "events" | "taps") =>
+      this.sql.exec<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM ${table} WHERE status = 'queued'`).one().t;
+    const tap = min("taps");
+    const ev = min("events");
+    const times: number[] = [];
+    if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil()));
+    if (ev !== null) times.push(Math.max(ev, this.earliestSend(now)));
+    return times.length ? Math.min(...times) : null;
+  }
+
+  /**
    * Make sure an alarm runs when the next send is allowed. Never pulls an alarm earlier
    * than that: during a pause or with the budget used up, new comments just wait in
    * line instead of waking the object for nothing.
@@ -381,7 +409,8 @@ export class AccountDO extends DurableObject<Env> {
   private async wake(now: number) {
     const current = await this.ctx.storage.getAlarm();
     if (current !== null && current <= now) return;
-    const at = this.earliestSend(now);
+    const at = this.nextRun(now);
+    if (at === null) return;
     if (current === null || at < current) await this.ctx.storage.setAlarm(at);
   }
 
@@ -696,16 +725,16 @@ export class AccountDO extends DurableObject<Env> {
    * When the account route was tried, its answer is the one that counts: the Page's
    * refusal only said that route is closed.
    */
-  private async send(c: GraphCreds, to: graph.Recipient, message: OutMessage) {
+  private async send(c: GraphCreds, to: graph.Recipient, message: OutMessage, kind: "dm" | "msg") {
     const route = this.dmRoute(c);
     this.calls++;
     const r = await graph.sendMessage(c, to, message, route);
     const tryAccount = !r.ok && route === "page" && (r.error.kind === "permission" || r.error.kind === "token");
-    this.logSend("dm", r, tryAccount ? "route" : undefined);
+    this.logSend(kind, r, tryAccount ? "route" : undefined);
     if (r.ok || !tryAccount) return r;
     this.calls++;
     const alt = await graph.sendMessage(c, to, message, "ig");
-    this.logSend("dm", alt);
+    this.logSend(kind, alt);
     if (alt.ok) {
       this.setKv("dm_route", "ig");
       return alt;
@@ -719,20 +748,22 @@ export class AccountDO extends DurableObject<Env> {
    * Send, and if Meta rejects the button template specifically, send the plain-text version.
    * `plainOnly`: Meta already refused this item's button, so go straight to the plain text.
    * `buttonRefused` tells the caller to remember that when the plain text has to wait.
+   * `kind`: "dm" for a first DM (a private reply, inside the hourly limit), "msg" for a
+   * message in a conversation the person opened (the link after a tap), which isn't.
    */
-  private async sendWithFallback(c: GraphCreds, to: graph.Recipient, m: { primary: OutMessage; fallback: OutMessage }, plainOnly = false) {
-    if (plainOnly) return { r: await this.send(c, to, m.fallback), usedFallback: true, buttonRefused: false };
-    let r = await this.send(c, to, m.primary);
+  private async sendWithFallback(c: GraphCreds, to: graph.Recipient, m: { primary: OutMessage; fallback: OutMessage }, kind: "dm" | "msg", plainOnly = false) {
+    if (plainOnly) return { r: await this.send(c, to, m.fallback, kind), usedFallback: true, buttonRefused: false };
+    let r = await this.send(c, to, m.primary, kind);
     if (r.ok || r.error.kind !== "template") return { r, usedFallback: false, buttonRefused: false };
     // The refused button used a slot. Only send the plain text if the hour has room for it.
-    if (!this.dmRoom(Date.now())) {
+    if (kind === "dm" && !this.dmRoom(Date.now())) {
       return {
         r: { ok: false as const, error: { ...r.error, kind: "unknown" as const, local: true, message: "Waiting for room in the hourly limit to send it as plain text." } },
         usedFallback: false,
         buttonRefused: true,
       };
     }
-    r = await this.send(c, to, m.fallback);
+    r = await this.send(c, to, m.fallback, kind);
     return { r, usedFallback: true, buttonRefused: false };
   }
 
@@ -782,7 +813,7 @@ export class AccountDO extends DurableObject<Env> {
         fail("Instagram won't let you message this person.");
         // Several refusals from different people in a few minutes means the account itself is limited.
         const refusals = this.sql.exec<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'dm' AND err = 'thread' AND created_at > ?`,
+          `SELECT COUNT(*) AS n FROM sends WHERE kind IN ('dm', 'msg') AND err = 'thread' AND created_at > ?`,
           now - 10 * MINUTE,
         ).one().n;
         if (refusals >= 3) {
@@ -798,7 +829,7 @@ export class AccountDO extends DurableObject<Env> {
         fail(`Meta refused for missing permission (code ${code}): ${e.message}`);
         // Only real permission refusals count: not late replies or unreachable people, which share code 10.
         const denied = this.sql.exec<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'dm' AND err = 'permission' AND created_at > ?`,
+          `SELECT COUNT(*) AS n FROM sends WHERE kind IN ('dm', 'msg') AND err = 'permission' AND created_at > ?`,
           now - 10 * MINUTE,
         ).one().n;
         if (denied >= 3) {
@@ -885,7 +916,7 @@ export class AccountDO extends DurableObject<Env> {
     // attempts > 0 means an earlier try had an unclear answer: requeues for a pause or
     // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
     const unclearBefore = ev.attempts > 0;
-    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), ev.fallback === 1);
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
     if (!r.ok) {
       if (unclearBefore && r.error.kind === "permanent") {
@@ -920,8 +951,9 @@ export class AccountDO extends DurableObject<Env> {
     ).rowsWritten > 0;
     if (!claimed) return "next";
 
-    // A normal message can be duplicated by a retry, so only one retry here.
-    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule), tap.fallback === 1);
+    // A normal message can be duplicated by a retry, so only one retry here. It goes into a
+    // conversation the person opened by tapping, so Meta's hourly limit on first DMs doesn't apply.
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule), "msg", tap.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE taps SET fallback = 1 WHERE mid = ?`, tap.mid);
     if (!r.ok) return this.onFailure("taps", tap.mid, tap.attempts + 1, rule.id, r.error, 2);
     this.finish("taps", tap.mid, "sent", usedFallback ? "Sent as plain text (Meta refused the button)." : null);
@@ -967,7 +999,7 @@ export class AccountDO extends DurableObject<Env> {
     return "next";
   }
 
-  /** Drain the queue: as many DMs as the hourly budget allows, taps before comments, in due order. */
+  /** Drain the queue: taps first (outside the hourly limit), then as many comments as the hourly budget allows, in due order. */
   async alarm() {
     this.ready();
     const c = await this.creds();
@@ -978,11 +1010,11 @@ export class AccountDO extends DurableObject<Env> {
     if (paused) this.clearPause();
 
     this.calls = 0;
-    for (let i = 0; i < MAX_ITEMS_PER_RUN && this.calls + CALLS_PER_ITEM <= SUBREQUESTS_PER_RUN && this.dmRoom(Date.now()); i++) {
+    for (let i = 0; i < MAX_ITEMS_PER_RUN && this.calls + CALLS_PER_ITEM <= SUBREQUESTS_PER_RUN; i++) {
       const t = Date.now();
       // Each pick reads one row from the (status, next_at) index.
       const tap = this.sql.exec<TapRow>(`SELECT * FROM taps WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
-      const ev = tap ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      const ev = tap || !this.dmRoom(t) ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
       if (!tap && !ev) break;
       const outcome = tap ? await this.deliverTap(tap, c) : await this.deliverComment(ev!, c);
       // A pause set anywhere (here, or by a health check meanwhile) ends the run at once.
@@ -994,11 +1026,9 @@ export class AccountDO extends DurableObject<Env> {
   /** Set the next alarm for the earliest moment there is something to send and budget to send it. */
   private async scheduleNext() {
     const now = Date.now();
-    const due = this.sql.exec<{ t: number | null }>(
-      `SELECT MIN(t) AS t FROM (SELECT MIN(next_at) AS t FROM events WHERE status = 'queued' UNION ALL SELECT MIN(next_at) FROM taps WHERE status = 'queued')`,
-    ).one().t;
-    if (due === null) return;
-    await this.ctx.storage.setAlarm(Math.max(due, now + 1000, this.earliestSend(now)));
+    const at = this.nextRun(now);
+    if (at === null) return;
+    await this.ctx.storage.setAlarm(Math.max(at, now + 1000));
   }
 
   /* ============================================================= maintenance */

@@ -239,15 +239,48 @@ describe("comment to DM", () => {
 
   it("respects the hourly DM budget", async () => {
     const { g, cookie } = await setup("1008");
-    // Use the budget up front, as if 150 DMs went out in the last hour.
-    for (let i = 0; i < 150; i++) await postWebhook(commentHook("1008", { id: `C${i}`, text: "link", from: `U${i}` }));
-    for (let i = 0; i < 8; i++) await drain("1008"); // 25 per run
-    expect(g.sends()).toHaveLength(150);
+    // Use the budget up front (DM_PER_HOUR is 20 in tests), as if 20 DMs went out in the last hour.
+    for (let i = 0; i < 20; i++) await postWebhook(commentHook("1008", { id: `C${i}`, text: "link", from: `U${i}` }));
+    for (let i = 0; i < 3; i++) await drain("1008");
+    expect(g.sends()).toHaveLength(20);
     await postWebhook(commentHook("1008", { id: "C-extra", text: "link", from: "U-extra" }));
     await drain("1008");
-    expect(g.sends()).toHaveLength(150);
+    expect(g.sends()).toHaveLength(20);
     const ov = (await api(cookie, "GET", "/accounts/1008/overview")).data;
-    expect(ov.usage).toMatchObject({ dm_hour: 150, queued: 1 });
+    expect(ov.usage).toMatchObject({ dm_hour: 20, queued: 1 });
+  });
+
+  it("keeps the hourly DM count right as sends age out, without recounting the hour", async () => {
+    await setup("1029");
+    await runInDurableObject(stubFor("1029"), async (o: unknown, state: DurableObjectState) => {
+      const inst = o as { dmCount: unknown; dmUsed(now: number): number };
+      const now = Date.now();
+      for (let i = 0; i < 5; i++) state.storage.sql.exec(`INSERT INTO sends (kind, ok, created_at) VALUES ('dm', 1, ?)`, now - 3600_000 + 300);
+      for (let i = 0; i < 3; i++) state.storage.sql.exec(`INSERT INTO sends (kind, ok, created_at) VALUES ('dm', 1, ?)`, now - 60_000);
+      state.storage.sql.exec(`INSERT INTO sends (kind, ok, created_at) VALUES ('msg', 1, ?)`, now - 60_000);
+      inst.dmCount = null;
+      expect(inst.dmUsed(Date.now())).toBe(8);
+      await new Promise((r) => setTimeout(r, 400)); // the first five age past the hour
+      expect(inst.dmUsed(Date.now())).toBe(3);
+    });
+  });
+
+  it("sends the link after a tap even when the hourly DM budget is used up, and doesn't count it", async () => {
+    const { g, cookie, ruleId } = await setup("1028", { ...RULE, flow: "opener", opener_text: "Want the guide?", opener_button: "Send it" });
+    for (let i = 0; i < 20; i++) await postWebhook(commentHook("1028", { id: `C${i}`, text: "link", from: `U${i}` }));
+    for (let i = 0; i < 3; i++) await drain("1028");
+    expect(g.sends()).toHaveLength(20);
+    await postWebhook(commentHook("1028", { id: "C-extra", text: "link", from: "U-extra" }));
+    // Every opener went out, so the hour is full. Two people tap: their links go out anyway.
+    await postWebhook(tapHook("1028", { mid: "P1", from: "U0", payload: `open:${ruleId}` }));
+    await postWebhook(tapHook("1028", { mid: "P2", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1028");
+    const sends = g.sends();
+    expect(sends).toHaveLength(22);
+    expect(sends.slice(20).map((x) => x.body.recipient)).toEqual([{ id: "U0" }, { id: "U1" }]);
+    const ov = (await api(cookie, "GET", "/accounts/1028/overview")).data;
+    // The links don't use the hourly budget, and the new comment still waits for room.
+    expect(ov.usage).toMatchObject({ dm_hour: 20, queued: 1 });
   });
 
   it("ask-first flow: the button tap brings the link, once", async () => {
@@ -561,9 +594,9 @@ describe("queue safety", () => {
         ? { status: 400, body: { error: { code: 100, message: "(#100) Invalid button template payload" } } }
         : undefined,
     );
-    // 149 DMs went out in the last hour: one slot left.
+    // 19 DMs went out in the last hour (DM_PER_HOUR is 20 in tests): one slot left.
     await runInDurableObject(stubFor("1115"), (o: unknown, state: DurableObjectState) => {
-      for (let i = 0; i < 149; i++) state.storage.sql.exec(`INSERT INTO sends (kind, ok, created_at) VALUES ('dm', 1, ?)`, Date.now() - 1000);
+      for (let i = 0; i < 19; i++) state.storage.sql.exec(`INSERT INTO sends (kind, ok, created_at) VALUES ('dm', 1, ?)`, Date.now() - 1000);
       (o as { dmCount: unknown }).dmCount = null;
     });
     await postWebhook(commentHook("1115", { id: "C1", text: "link", from: "U1" }));

@@ -15,7 +15,7 @@ export interface Env {
   /* Vars (wrangler.jsonc) */
   META_APP_ID?: string;       // Lets the health check confirm *this* app is the one subscribed.
   GRAPH_VERSION?: string;     // e.g. v27.0
-  DM_PER_HOUR?: string;       // Per account. Meta documents 750/h; accounts get flagged far lower.
+  DM_PER_HOUR?: string;       // First DMs (private replies) per hour, per account. Meta allows 750. Tap links don't count.
   PUBLIC_REPLIES_PER_HOUR?: string;
   PUBLIC_REPLIES_PER_DAY?: string;
   OWNER_NAME?: string;        // Shown on the privacy page Meta requires.
@@ -109,7 +109,7 @@ export function limitsFrom(env: Env): Limits {
     return Number.isFinite(x) && x > 0 ? Math.floor(x) : d;
   };
   return {
-    dmPerHour: n(env.DM_PER_HOUR, 150),
+    dmPerHour: n(env.DM_PER_HOUR, 750),
     publicPerHour: n(env.PUBLIC_REPLIES_PER_HOUR, 15),
     publicPerDay: n(env.PUBLIC_REPLIES_PER_DAY, 100),
   };

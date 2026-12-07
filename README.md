@@ -21,10 +21,12 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 ## Limits
 
 - **Automations:** no limit.
-- **DMs:** 150 sends an hour per Instagram account. Ask first uses two per person (the button, then the link), and failed tries count too. Anything past that waits in a queue and goes out as room frees up. Change it with `DM_PER_HOUR`.
+- **DMs:** 750 first DMs an hour per Instagram account, Meta's limit for replies to comments ([Meta docs](https://developers.facebook.com/docs/messenger-platform/overview/rate-limiting)). It's shared by all your posts and automations. Anything past that waits in a queue and goes out as room frees up. Lower it with `DM_PER_HOUR`.
+- **Ask first:** the link after a tap doesn't count toward the 750 and doesn't wait behind queued comments. It goes into a conversation the person opened, which Meta limits per second, not per hour.
 - **Public replies:** 15 an hour and 100 a day per account, so the account doesn't get flagged.
 - **Meta's rules:** one DM per comment, within 7 days of the comment (the app stops trying at 6.5 days). Ask first: the link must go out within 24 hours of the tap (the app stops at 23 hours).
-- **Cloudflare free plan:** about 4,000 answered comments a day, or about 2,400 with Ask first, shared by all your accounts. It resets daily. Workers Paid ($5 a month) raises it.
+- **Cloudflare free plan:** about 4,000 answered comments a day, or about 2,400 with Ask first, shared by all your accounts. It resets daily.
+- **Cloudflare Workers Paid ($5 a month):** 50 million rows written a month are included, about 2 million answered comments. Use it if you post a lot.
 
 ## Setup (about 30 minutes)
 

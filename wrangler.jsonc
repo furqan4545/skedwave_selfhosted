@@ -28,7 +28,7 @@
   // the health check) is set the same way, so this file stays the same for everyone.
   "vars": {
     "GRAPH_VERSION": "v27.0",
-    "DM_PER_HOUR": "150",
+    "DM_PER_HOUR": "750",
     "PUBLIC_REPLIES_PER_HOUR": "15",
     "PUBLIC_REPLIES_PER_DAY": "100",
     "OWNER_NAME": "",

@@ -14,6 +14,8 @@ export default defineConfig({
           ADMIN_PASSWORD: "correct horse battery",
           ENCRYPTION_KEY: "test-encryption-key-0123456789abcdef",
           META_APP_ID: "APP1",
+          // A small hourly limit keeps the budget tests fast. Production default is 750.
+          DM_PER_HOUR: "20",
           // Local .dev.vars may point at a fake Graph server for previews; tests mock fetch instead.
           GRAPH_BASE_OVERRIDE: "",
         },
