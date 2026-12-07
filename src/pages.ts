@@ -112,10 +112,10 @@ ${extraCss}</style>
 export function loginPage(n: string, error?: string): string {
   return shell(
     n,
-    "Sign in · Comment DM",
+    "Sign in · Skedwave",
     `<main class="page">
   <form class="card panel" method="post" action="/login" novalidate>
-    <h1>Comment DM</h1>
+    <h1>Skedwave</h1>
     <p class="muted">Sign in to manage your Instagram automations.</p>
     <div class="field">
       <label for="password">Password</label>
@@ -133,7 +133,7 @@ export function loginPage(n: string, error?: string): string {
 export function messagePage(n: string, title: string, text: string, list: string[] = []): string {
   return shell(
     n,
-    `${title} · Comment DM`,
+    `${title} · Skedwave`,
     `<main class="page"><div class="card panel">
   <h1>${esc(title)}</h1>
   <p class="muted">${esc(text)}</p>

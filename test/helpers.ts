@@ -36,7 +36,7 @@ export function fakeGraph(opts: { igId: string; pageId?: string | null; username
     }
     if (c.path === "/me/assigned_instagram_accounts") return { body: { data: pageId ? [] : [{ id: igId, username }] } };
     if (c.method === "POST" && c.path.endsWith("/subscribed_apps")) return { body: { success: true } };
-    if (c.path === `/${igId}/subscribed_apps`) return { body: { data: [{ id: "APP1", name: "Comment DM", subscribed_fields: ["comments", "messages"] }] } };
+    if (c.path === `/${igId}/subscribed_apps`) return { body: { data: [{ id: "APP1", name: "Skedwave", subscribed_fields: ["comments", "messages"] }] } };
     if (c.method === "POST" && c.path.endsWith("/messages")) return { body: { recipient_id: "R", message_id: `mid.${++n}` } };
     if (c.method === "POST" && c.path.endsWith("/replies")) return { body: { id: `reply${++n}` } };
     if (c.path === `/${igId}/media`) {

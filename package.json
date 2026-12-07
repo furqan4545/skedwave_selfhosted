@@ -1,8 +1,8 @@
 {
-  "name": "comment-dm",
+  "name": "skedwave-selfhosted",
   "version": "1.0.0",
   "private": true,
-  "description": "Self-hosted Instagram comment-to-DM automation on Cloudflare Workers. A small, free ManyChat replacement.",
+  "description": "Skedwave self-hosted: Instagram comment-to-DM automation on Cloudflare Workers. A free ManyChat alternative.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
@@ -18,5 +18,8 @@
     "typescript": "^5.9.0",
     "vitest": "^5.1.2",
     "wrangler": "^4.171.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }
