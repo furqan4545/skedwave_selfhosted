@@ -29,7 +29,7 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 - **DMs:** 750 first DMs an hour per Instagram account, Meta's limit for replies to comments ([Meta docs](https://developers.facebook.com/docs/messenger-platform/overview/rate-limiting)). It's shared by all your posts and automations. Anything past that waits in a queue and goes out as room frees up. Lower it with `DM_PER_HOUR`.
 - **Ask first:** the link after a tap doesn't count toward the 750 and doesn't wait behind queued comments. It goes into a conversation the person opened, which Meta limits per second, not per hour.
 - **Public replies:** 15 an hour and 100 a day per account, so the account doesn't get flagged.
-- **Comment likes:** 100 an hour and 1,000 a day per account (change with `LIKES_PER_HOUR` and `LIKES_PER_DAY`). Only for accounts connected through a Facebook Page, and Instagram doesn't allow liking comments from private accounts. Needs the `instagram_manage_engagement` permission on the token.
+- **Comment likes:** 100 an hour and 1,000 a day per account (change with `LIKES_PER_HOUR` and `LIKES_PER_DAY`). Only for accounts connected with a Facebook-login token (starts with `EAA`), and Instagram doesn't allow liking comments from private accounts. The token needs `instagram_manage_engagement`: see [Turn on comment likes](#turn-on-comment-likes).
 - **Meta's rules:** one DM per comment, within 7 days of the comment (the app stops trying at 6.5 days). Ask first: the link must go out within 24 hours of the tap (the app stops at 23 hours). The follow-up too: someone who opens the link a day or more after tapping doesn't get it.
 - **Follow-up:** works only with Ask first and **Count link opens** on. Instagram allows more messages only after the person taps a button, and the counted link is how the app knows they opened it.
 - **Cloudflare free plan:** about 4,000 answered comments a day, or about 2,400 with Ask first, shared by all your accounts. It resets daily.
@@ -62,7 +62,7 @@ npm run deploy
 ```
 
 - Note the URL it prints, like `https://comment-dm.you.workers.dev`. Below it's called `WORKER`.
-- Optional settings live in `wrangler.jsonc` → `vars`: `OWNER_NAME`, `CONTACT_EMAIL`, `DM_PER_HOUR`, `PUBLIC_REPLIES_PER_HOUR`, `PUBLIC_REPLIES_PER_DAY`.
+- Optional settings live in `wrangler.jsonc` → `vars`: `OWNER_NAME`, `CONTACT_EMAIL`, `DM_PER_HOUR`, `PUBLIC_REPLIES_PER_HOUR`, `PUBLIC_REPLIES_PER_DAY`, `LIKES_PER_HOUR`, `LIKES_PER_DAY`.
 
 ### 2. Instagram
 
@@ -95,6 +95,7 @@ At developers.facebook.com:
 **Option B, if Add is greyed out** (the app and the Instagram account are in different portfolios). In the app, go to **Use cases → Customize → API setup with Unified login**:
 
 - Step 1: **Create new configuration**, and keep the template (system-user token, never expires).
+  - To like comments, add `instagram_manage_engagement` to it under **Facebook Login for Business → Configurations → Edit → Permissions**. The **Edit permissions** box on the API setup page doesn't list it.
 - Step 2: **Add account** with the **Instagram Tester** role. Accept it at instagram.com → **Settings → Apps and websites → Tester Invites**.
 - **Generate token.** In the Meta window, switch **Business portfolio** to the one with your Instagram account, tick the account, and copy the token.
 
@@ -116,6 +117,18 @@ At developers.facebook.com:
   - Select **Setup → Check now**.
   - If only accounts with a role on the app work, request **Advanced Access** for `instagram_manage_comments` and `instagram_manage_messages` under **App Review**.
 - Turn off the same automation in ManyChat, so nobody gets two DMs.
+
+## Turn on comment likes
+
+Already set up without likes? A token only has the permissions it was made with, so you need a new one. Your automations and history stay.
+
+1. **Use cases → Customize → Permissions and features:** **Add** `instagram_manage_engagement`.
+2. Put it on the token:
+   - Option A: tick it when you generate the system user's token.
+   - Option B: **Facebook Login for Business → Configurations → Edit → Permissions**, tick it, **Save**.
+3. Generate a new token, the same way as in step 4.
+4. In `WORKER/admin`: **Setup → Connect another account**, paste the new token, **Connect account**. The same Instagram account just gets the new token.
+5. In each automation: **Edit → Like their comment**, then **Go live**. **Setup → Limits** shows the likes sent.
 
 ## Good to know
 
