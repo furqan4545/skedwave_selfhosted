@@ -1177,130 +1177,103 @@ describe("liking the comment", () => {
   });
 });
 
-describe("link card with the page's picture", () => {
+describe("plain link, so Instagram shows the page's picture", () => {
+  const PIC = { ...RULE, link_picture: true };
   const PAGE = {
     "https://example.org/guide": `<!doctype html><html><head><title>Fallback title</title>
       <meta property="og:title" content="The Guide &amp; More">
       <meta property="og:image" content="/img/cover.jpg?w=1200&amp;h=630"></head><body>…</body></html>`,
   };
-  const isCard = (c: { body: any }) => c.body.message.attachment?.payload?.template_type === "generic";
 
-  it("sends the link as a card with the page's picture and title, and looks the page up once", async () => {
-    const { g, ruleId } = await setup("1801", RULE, undefined, PAGE);
+  it("ask first: the link goes alone as plain text, then the message", async () => {
+    const { g, ruleId } = await setup("1801", { ...PIC, flow: "opener", opener_text: "Want it?", opener_button: "Send it" });
     await postWebhook(commentHook("1801", { id: "C1", text: "link", from: "U1" }));
-    await postWebhook(commentHook("1801", { id: "C2", text: "link", from: "U2" }));
     await drain("1801");
-    const sends = g.sends();
-    expect(sends).toHaveLength(2);
-    const el = sends[0].body.message.attachment.payload.elements[0];
-    expect(sends[0].body.recipient).toEqual({ comment_id: "C1" });
-    expect(el).toMatchObject({
-      title: "Here's the guide",
-      subtitle: "The Guide & More",
-      image_url: "https://example.org/img/cover.jpg?w=1200&h=630",
-      buttons: [{ type: "web_url", title: "Open the guide" }],
-    });
-    expect(el.buttons[0].url).toContain(`/l/1801/${ruleId}`);
-    expect(el.default_action).toEqual({ type: "web_url", url: el.buttons[0].url });
-    expect(isCard(sends[1])).toBe(true);
-    expect(g.pageFetches).toEqual(["https://example.org/guide"]);
+    expect(g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
+    await postWebhook(tapHook("1801", { mid: "P1", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1801");
+    const [, link, text] = g.sends();
+    expect(link.body.recipient).toEqual({ id: "U1" });
+    expect(link.body.message.text).toMatch(new RegExp(`^${ORIGIN}/l/1801/${ruleId}\\?v=[0-9a-z]+$`));
+    expect(text.body.message).toEqual({ text: "Here's the guide" });
+    expect(g.sends()).toHaveLength(3);
+    // Instagram reads the link to show the picture: it already leads to the page, and isn't counted as an open.
+    const bot = await SELF.fetch(link.body.message.text, { redirect: "manual", headers: { "user-agent": "facebookexternalhit/1.1" } });
+    expect(bot.status).toBe(302);
+    expect(bot.headers.get("location")).toBe("https://example.org/guide");
   });
 
-  it("ask first: the opener keeps its button, the link after the tap is the card", async () => {
-    const { g, ruleId } = await setup("1802", { ...RULE, flow: "opener", opener_text: "Want it?", opener_button: "Send it" }, undefined, PAGE);
+  it("a counted link leads to the new page as soon as it goes out, even right after an edit", async () => {
+    const { g, cookie, ruleId } = await setup("1802", { ...PIC, flow: "opener", opener_text: "Want it?", opener_button: "Send it" });
     await postWebhook(commentHook("1802", { id: "C1", text: "link", from: "U1" }));
     await drain("1802");
-    expect(g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
     await postWebhook(tapHook("1802", { mid: "P1", from: "U1", payload: `open:${ruleId}` }));
     await drain("1802");
-    const link = g.sends()[1];
-    expect(link.body.recipient).toEqual({ id: "U1" });
-    expect(isCard(link)).toBe(true);
-    expect(link.body.message.attachment.payload.elements[0].title).toBe("Here's the guide");
+    expect((await api(cookie, "PUT", `/accounts/1802/rules/${ruleId}`, { ...PIC, flow: "opener", opener_text: "Want it?", opener_button: "Send it", link_url: "https://example.org/new" })).status).toBe(200);
+    // Until a DM carries the new link, the counted link still leads to the old one.
+    const before = await SELF.fetch(`${ORIGIN}/l/1802/${ruleId}`, { redirect: "manual", headers: { "user-agent": "facebookexternalhit/1.1" } });
+    expect(before.headers.get("location")).toBe("https://example.org/guide");
+    await postWebhook(commentHook("1802", { id: "C2", text: "link", from: "U2" }));
+    await drain("1802");
+    await postWebhook(tapHook("1802", { mid: "P2", from: "U2", payload: `open:${ruleId}` }));
+    await drain("1802");
+    const after = await SELF.fetch(`${ORIGIN}/l/1802/${ruleId}`, { redirect: "manual", headers: { "user-agent": "facebookexternalhit/1.1" } });
+    expect(after.headers.get("location")).toBe("https://example.org/new");
+    // A new link gets a new address tag, so Instagram looks the new page up instead of reusing the old picture.
+    const links = g.sends().filter((x) => x.body.message.text?.includes(`/l/1802/${ruleId}`)).map((x) => x.body.message.text);
+    expect(links).toHaveLength(2);
+    expect(links[0]).not.toBe(links[1]);
   });
 
-  it("sends the button message when Meta refuses the card, and doesn't try the card again", async () => {
-    const { g, cookie } = await setup("1803", RULE, (c) =>
-      c.method === "POST" && c.path.endsWith("/messages") && c.body.message.attachment?.payload?.template_type === "generic"
-        ? { status: 400, body: { error: { code: 100, message: "(#100) Invalid image_url" } } }
-        : undefined, PAGE);
+  it("without Ask first, the text and the link share the one message Instagram allows", async () => {
+    const { g, ruleId } = await setup("1803", PIC);
     await postWebhook(commentHook("1803", { id: "C1", text: "link", from: "U1" }));
     await drain("1803");
-    await postWebhook(commentHook("1803", { id: "C2", text: "link", from: "U2" }));
-    await drain("1803");
-    const kinds = g.sends().map((x) => x.body.message.attachment?.payload?.template_type);
-    expect(kinds).toEqual(["generic", "button", "button"]);
-    const ov = (await api(cookie, "GET", "/accounts/1803/overview")).data;
-    const ev = ov.activity.find((e: any) => e.id === "C1");
-    expect(ev.status).toBe("sent");
-    expect(ev.detail).toContain("without the picture");
+    expect(g.sends()).toHaveLength(1);
+    expect(g.sends()[0].body.recipient).toEqual({ comment_id: "C1" });
+    expect(g.sends()[0].body.message.text).toMatch(new RegExp(`^Here's the guide\n\n${ORIGIN}/l/1803/${ruleId}\\?v=[0-9a-z]+$`));
   });
 
-  it("uses the button message when the text is too long for a card, the picture is off, or the page has none", async () => {
-    const long = await setup("1804", { ...RULE, link_text: "x".repeat(81) }, undefined, PAGE);
+  it("with {link} in the message, the link goes where it's typed, in one message", async () => {
+    const { g, ruleId } = await setup("1804", { ...PIC, flow: "opener", opener_text: "Want it?", opener_button: "Send it", link_text: "Here: {link} enjoy", track_clicks: false });
     await postWebhook(commentHook("1804", { id: "C1", text: "link", from: "U1" }));
     await drain("1804");
-    expect(long.g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
-    vi.restoreAllMocks();
+    await postWebhook(tapHook("1804", { mid: "P1", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1804");
+    expect(g.sends()).toHaveLength(2);
+    expect(g.sends()[1].body.message).toEqual({ text: "Here: https://example.org/guide enjoy" });
+  });
 
-    const off = await setup("1805", { ...RULE, link_picture: false }, undefined, PAGE);
+  it("if the message after the link fails, the link isn't sent again", async () => {
+    const { g, cookie, ruleId } = await setup("1805", { ...PIC, flow: "opener", opener_text: "Want it?", opener_button: "Send it" }, (c) =>
+      c.method === "POST" && c.path.endsWith("/messages") && c.body.message.text === "Here's the guide"
+        ? { status: 400, body: { error: { code: 100, message: "(#100) Something about the message" } } }
+        : undefined);
     await postWebhook(commentHook("1805", { id: "C1", text: "link", from: "U1" }));
     await drain("1805");
-    expect(off.g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
-    expect(off.g.pageFetches).toEqual([]);
-    vi.restoreAllMocks();
+    await postWebhook(tapHook("1805", { mid: "P1", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1805");
+    await drain("1805");
+    const links = g.sends().filter((x) => x.body.message.text?.includes("/l/1805/"));
+    expect(links).toHaveLength(1);
+    const ov = (await api(cookie, "GET", "/accounts/1805/overview")).data;
+    const tap = ov.activity.find((a: any) => a.kind === "tap");
+    expect(tap.status).toBe("sent");
+    expect(tap.detail).toContain("Link sent");
+  });
 
-    const none = await setup("1806", RULE, undefined, { "https://example.org/guide": "<html><head><title>No picture</title></head></html>" });
+  it("with the picture off, the link is a button, and a missing button name is filled in only when it's on", async () => {
+    const { g, cookie } = await setup("1806", RULE);
     await postWebhook(commentHook("1806", { id: "C1", text: "link", from: "U1" }));
     await drain("1806");
-    expect(none.g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
-  });
-
-  it("keeps the button message when the text has {link}, since cards don't show on instagram.com", async () => {
-    const { g } = await setup("1808", { ...RULE, link_text: "Here: {link}" }, undefined, PAGE);
-    await postWebhook(commentHook("1808", { id: "C1", text: "link", from: "U1" }));
-    await drain("1808");
     expect(g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
+    expect((await api(cookie, "POST", "/accounts/1806/rules", { ...RULE, name: "B", keywords: ["b"], link_button: "" })).status).toBe(422);
+    expect((await api(cookie, "POST", "/accounts/1806/rules", { ...PIC, name: "C", keywords: ["c"], link_button: "" })).status).toBe(200);
   });
 
-  it("an error about the person doesn't turn the card off for everyone else", async () => {
-    const { g } = await setup("1809", RULE, (c) =>
-      c.method === "POST" && c.path.endsWith("/messages") && c.body.recipient.comment_id === "GONE"
-        ? { status: 400, body: { error: { code: 100, error_subcode: 33, message: "Unsupported post request. Object with ID 'GONE' does not exist" } } }
-        : undefined, PAGE);
-    await postWebhook(commentHook("1809", { id: "GONE", text: "link", from: "U1" }));
-    await drain("1809");
-    await postWebhook(commentHook("1809", { id: "C2", text: "link", from: "U2" }));
-    await drain("1809");
-    const sent = g.sends().map((x) => `${x.body.recipient.comment_id}:${x.body.message.attachment.payload.template_type}`);
-    // The failed comment isn't retried as a button (the person is the problem), and C2 still gets the card.
-    expect(sent).toEqual(["GONE:generic", "C2:generic"]);
-  });
-
-  it("follows a few redirects to the page, and gives up on long chains", async () => {
-    const { g } = await setup("1810", { ...RULE, link_url: "https://example.org/go" }, undefined, {
-      "https://example.org/go": { status: 301, body: "", location: "/guide" },
-      ...PAGE,
-    });
-    await postWebhook(commentHook("1810", { id: "C1", text: "link", from: "U1" }));
-    await drain("1810");
-    expect(g.sends()[0].body.message.attachment.payload.elements[0].image_url).toBe("https://example.org/img/cover.jpg?w=1200&h=630");
-    expect(g.pageFetches).toEqual(["https://example.org/go", "https://example.org/guide"]);
-    vi.restoreAllMocks();
-
-    const loop = await setup("1811", { ...RULE, link_url: "https://example.org/a" }, undefined, {
-      "https://example.org/a": { status: 302, body: "", location: "/b" },
-      "https://example.org/b": { status: 302, body: "", location: "/a" },
-    });
-    await postWebhook(commentHook("1811", { id: "C1", text: "link", from: "U1" }));
-    await drain("1811");
-    expect(loop.g.sends()[0].body.message.attachment.payload.template_type).toBe("button");
-    expect(loop.g.pageFetches).toHaveLength(4);
-  });
-
-  it("shows the editor what the page will look like", async () => {
-    const { cookie } = await setup("1807", RULE, undefined, PAGE);
-    const r = await api(cookie, "GET", `/link-preview?url=${encodeURIComponent("https://example.org/guide")}`);
+  it("shows the editor what the page will look like, following redirects", async () => {
+    const { cookie } = await setup("1807", RULE, undefined, { "https://example.org/go": { status: 301, body: "", location: "/guide" }, ...PAGE });
+    const r = await api(cookie, "GET", `/link-preview?url=${encodeURIComponent("https://example.org/go")}`);
     expect(r.data).toEqual({ image: "https://example.org/img/cover.jpg?w=1200&h=630", title: "The Guide & More", found: true });
     const bad = await api(cookie, "GET", `/link-preview?url=${encodeURIComponent("javascript:alert(1)")}`);
     expect(bad.data).toEqual({ image: null, title: null, found: false });

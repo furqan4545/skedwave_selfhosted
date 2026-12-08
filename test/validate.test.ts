@@ -10,9 +10,13 @@ describe("validateRule", () => {
     if (r.ok) expect(r.rule).toMatchObject({ active: true, match_mode: "word", flow: "direct", once_per_user: true, track_clicks: true });
   });
   it("explains what's missing in plain words", () => {
+    // The page's picture is on unless turned off: the link goes as plain text, so no button name is needed.
     const r = validateRule({});
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(Object.keys(r.errors).sort()).toEqual(["keywords", "link_button", "link_text", "link_url", "name"]);
+    if (!r.ok) expect(Object.keys(r.errors).sort()).toEqual(["keywords", "link_text", "link_url", "name"]);
+    const b = validateRule({ link_picture: false });
+    if (!b.ok) expect(Object.keys(b.errors).sort()).toEqual(["keywords", "link_button", "link_text", "link_url", "name"]);
+    else expect.unreachable();
   });
   it("rejects non-http links, punctuation-only keywords and catch-all rules on every post", () => {
     const bad = (o: object) => { const r = validateRule({ ...good, ...o }); return r.ok ? {} : r.errors; };

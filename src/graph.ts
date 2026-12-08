@@ -121,29 +121,12 @@ export type Recipient = { comment_id: string } | { id: string };
 export interface ButtonWeb { type: "web_url"; url: string; title: string }
 export interface ButtonPostback { type: "postback"; title: string; payload: string }
 
-/** One card of Instagram's generic template: a picture, a title, a smaller line and buttons. */
-export interface CardElement {
-  title: string;
-  subtitle?: string;
-  image_url: string;
-  default_action?: { type: "web_url"; url: string };
-  buttons: (ButtonWeb | ButtonPostback)[];
-}
-
 export type OutMessage =
   | { text: string }
-  | { attachment: { type: "template"; payload: { template_type: "button"; text: string; buttons: (ButtonWeb | ButtonPostback)[] } } }
-  | { attachment: { type: "template"; payload: { template_type: "generic"; elements: CardElement[] } } };
+  | { attachment: { type: "template"; payload: { template_type: "button"; text: string; buttons: (ButtonWeb | ButtonPostback)[] } } };
 
 export const buttonMessage = (text: string, buttons: (ButtonWeb | ButtonPostback)[]): OutMessage => ({
   attachment: { type: "template", payload: { template_type: "button", text: text.slice(0, 640), buttons } },
-});
-
-/** Meta allows 80 characters each for a card's title and its smaller line. */
-export const CARD_TEXT_MAX = 80;
-
-export const cardMessage = (card: CardElement): OutMessage => ({
-  attachment: { type: "template", payload: { template_type: "generic", elements: [card] } },
 });
 
 /** Where DMs are posted: the linked Facebook Page with its Page token, or the Instagram account itself. */

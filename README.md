@@ -8,7 +8,7 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 
 - Someone comments a keyword (say `LINK`) on a post or Reel, and gets a DM with your message and a link button. Keywords can be words, numbers or emoji (🙌 also matches 🙌🏽).
 - Followers and non-followers both get it. Non-followers find it in Message Requests.
-- **Link card:** the link arrives as a card with the page's picture and title, like a link preview. The picture comes from the page itself (its `og:image`), so each link gets its own. Turn it off per automation with **Show the page's picture**.
+- **Link picture:** the link goes as a plain link, so Instagram shows the page's picture, title and site under it, the same as a link you send from the app. Each page shows its own picture (its `og:image`). Turn it off per automation with **Show the page's picture** to send a message with a button instead.
 - **Ask first:** the DM shows a button first, and the link arrives when they tap it.
 - **Follow-up:** with Ask first, you can send one more message (say "Enjoy!") the first time someone opens the link.
 - Optional public reply under the comment, picked at random from the replies you write.
@@ -32,7 +32,7 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 - **Public replies:** 15 an hour and 100 a day per account, so the account doesn't get flagged.
 - **Comment likes:** 100 an hour and 1,000 a day per account (change with `LIKES_PER_HOUR` and `LIKES_PER_DAY`). Only for accounts connected with a Facebook-login token (starts with `EAA`), and Instagram doesn't allow liking comments from private accounts. The token needs `instagram_manage_engagement`: see [Turn on comment likes](#turn-on-comment-likes).
 - **Meta's rules:** one DM per comment, within 7 days of the comment (the app stops trying at 6.5 days). Ask first: the link must go out within 24 hours of the tap (the app stops at 23 hours). The follow-up too: someone who opens the link a day or more after tapping doesn't get it.
-- **Link card:** Instagram allows 80 characters of text on a card, so a longer message goes out without the picture. So does a link to a page with no picture. Cards don't show on instagram.com at all, so a message with `{link}` (there for people on the web) also goes out without the picture, as a message with a button.
+- **Link picture:** with Ask first, the link goes in a message of its own (so only the picture card shows), and your message follows it. Without Ask first, Meta allows one message per comment, so your text and the link share it and the picture shows under the text. A page with no picture shows just the link. With **Count link opens** on, the link is this app's short address: Instagram follows it to your page for the picture, and its visit isn't counted as an open.
 - **Follow-up:** works only with Ask first and **Count link opens** on. Instagram allows more messages only after the person taps a button, and the counted link is how the app knows they opened it.
 - **Cloudflare free plan:** about 4,000 answered comments a day, or about 2,400 with Ask first, shared by all your accounts. It resets daily.
 - **Cloudflare Workers Paid ($5 a month):** 50 million rows written a month are included, about 2 million answered comments. Use it if you post a lot.
@@ -134,8 +134,8 @@ Already set up without likes? A token only has the permissions it was made with,
 
 ## Good to know
 
-- If Meta refuses the picture card, the link goes out with just the button, and that automation stops trying the card until its picture changes. If Meta refuses the button, the DM goes out as plain text with the link.
-- The app looks up each page's picture when it first sends the link, then once a day, so a new picture on the page shows up within a day.
+- If Meta refuses the button, the DM goes out as plain text with the link.
+- Instagram makes the link picture itself and keeps it for a while. Changing an automation's link shows the new page's picture right away. Changing the picture on the same page can take a while to show.
 - When Meta says slow down, sending pauses for 15 minutes, doubling up to 4 hours. A spam block pauses that account for 24 hours (**Resume now** ends it early).
 - A comment that came in during a pause still gets its DM if it is less than 6.5 days old.
 

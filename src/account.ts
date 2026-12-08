@@ -3,7 +3,6 @@ import { seal, unseal } from "./crypto";
 import * as graph from "./graph";
 import type { GraphCreds, GraphError, GraphResult, OutMessage } from "./graph";
 import { pickRule, pickVariant } from "./match";
-import { pagePreview } from "./preview";
 import { cleanDraft, sameAsLive, validateRule, type FieldErrors } from "./validate";
 import { limitsFrom } from "./types";
 import type { DiscoveredAccount, Env, IngestBatch, LoginMode, Rule, RuleDraft } from "./types";
@@ -25,7 +24,7 @@ const DAY = 24 * HOUR;
 type SendKind = "dm" | "msg" | "public" | "like";
 const MAX_ITEMS_PER_RUN = 100;         // rows looked at per alarm run (sends and cheap skips)
 const SUBREQUESTS_PER_RUN = 45;        // Workers Free allows 50 outbound calls per invocation
-const CALLS_PER_ITEM = 9;              // worst case for one comment: page lookup, picture card, button and plain text (Page route, account route), public reply, like
+const CALLS_PER_ITEM = 6;              // worst case for one comment: Page route, account route, plain-text retry, public reply, like
 const PRIVATE_REPLY_MAX_AGE = 6.5 * DAY; // Meta allows a private reply within 7 days
 const TAP_MAX_AGE = 23 * HOUR;          // follow-ups must land inside the 24h window
 const STUCK_AFTER = 5 * MINUTE;         // a "sending" row older than this was interrupted
@@ -146,8 +145,10 @@ const MIGRATIONS: string[][] = [
     `ALTER TABLE events ADD COLUMN like_status TEXT`,
   ],
   [
-    // The link goes out as a card with the page's picture and title. On for every automation,
-    // old ones too. The rest is what the page showed when last looked up, kept by the server.
+    // The link goes out as a plain link, so Instagram shows the page's picture and title, like
+    // a link sent from the app. On for every automation, old ones too. (The other four columns
+    // are from a first try that sent a picture card. They're unused, kept so this step stays
+    // the same everywhere it already ran.)
     `ALTER TABLE rules ADD COLUMN link_picture INTEGER NOT NULL DEFAULT 1`,
     `ALTER TABLE rules ADD COLUMN link_image TEXT`,
     `ALTER TABLE rules ADD COLUMN link_title TEXT`,
@@ -165,7 +166,7 @@ interface RuleRow extends Record<string, SqlStorageValue> {
   opener_text: string | null; opener_button: string | null; link_text: string; link_url: string; link_button: string;
   track_clicks: number; once_per_user: number; created_at: number; updated_at: number; live_url: string | null;
   draft: string | null; published: number; followup: number; followup_text: string | null; like_comment: number;
-  link_picture: number; link_image: string | null; link_title: string | null; link_meta_url: string | null; link_meta_at: number | null;
+  link_picture: number;
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
@@ -797,44 +798,22 @@ export class AccountDO extends DurableObject<Env> {
   /** `code` (for a follow-up) says whose link it is, so opening it can bring their follow-up. */
   private linkFor(rule: Rule, code: string | null = null): string {
     const base = this.kv("public_url");
-    return rule.track_clicks && base ? `${base}/l/${this.kv("ig_id")}/${rule.id}${code ? `/${code}` : ""}` : rule.link_url;
+    if (!rule.track_clicks || !base) return rule.link_url;
+    // Instagram keeps the picture it found for an address. The ?v= part changes with the link,
+    // so after an edit the new page's picture shows instead of the old one. The route ignores it.
+    const v = rule.link_picture ? `?v=${shortHash(rule.link_url)}` : "";
+    return `${base}/l/${this.kv("ig_id")}/${rule.id}${code ? `/${code}` : ""}${v}`;
   }
 
   /**
-   * The page's picture and title for the link card, looked up at most once a day per link
-   * (once an hour while the page can't be read). Null: send the link without a picture.
+   * The link message. With "Show the page's picture" on, the link goes as plain text and
+   * Instagram shows the page's picture, title and site under it, the way it does for a link
+   * sent from the app. `own`: the link may go in a message of its own, so only that preview
+   * shows, and the message text follows in `after`. That needs a conversation the person
+   * opened (the link after a tap): a private reply is one message, so there the text and the
+   * link share it. With the picture off, it's a message with a button.
    */
-  private async pictureFor(rule: Rule): Promise<LinkPicture | null> {
-    if (!rule.link_picture) return null;
-    const now = Date.now();
-    let image = rule.link_image ?? null, title = rule.link_title ?? null;
-    const fresh = rule.link_meta_url === rule.link_url && !!rule.link_meta_at && now - rule.link_meta_at < (image === null ? HOUR : DAY);
-    if (!fresh) {
-      // Every request counts toward the run's limit, redirects too (at most 4 in all).
-      const p = await pagePreview(rule.link_url, 5_000, () => this.calls++);
-      let at = now;
-      if (p) {
-        image = p.image ?? "";
-        title = p.title;
-      } else {
-        // Couldn't read the page. Keep what this link showed before, and try again in an hour.
-        if (rule.link_meta_url !== rule.link_url) image = title = null;
-        if (image !== null) at = now - DAY + HOUR;
-      }
-      this.sql.exec(
-        `UPDATE rules SET link_image = ?, link_title = ?, link_meta_url = ?, link_meta_at = ? WHERE id = ?`,
-        image, title, rule.link_url, at, rule.id,
-      );
-      this.rulesCache = null;
-    }
-    return image ? { image, title } : null;
-  }
-
-  /**
-   * The link message: as a card with the page's picture when there is one and the message
-   * fits on a card, as a message with a button otherwise, and as plain text as the last resort.
-   */
-  private linkMessage(rule: Rule, code: string | null = null, pic: LinkPicture | null = null): LinkMessages {
+  private linkMessage(rule: Rule, code: string | null = null, own = false): { primary: OutMessage; fallback: OutMessage; after?: OutMessage } {
     const url = this.linkFor(rule, code);
     // {link} in the message shows the link in the text too: buttons don't show on instagram.com.
     const text = withLink(rule.link_text, url);
@@ -842,29 +821,29 @@ export class AccountDO extends DurableObject<Env> {
     const fallback = rule.link_text.includes(LINK_TOKEN) && utf8Length(text) <= 1000
       ? text
       : `${truncateUtf8(withLink(rule.link_text, "").trim(), 1000 - utf8Length(`\n\n${url}`))}\n\n${url}`;
-    const button: graph.ButtonWeb = { type: "web_url", url, title: rule.link_button };
-    // Cards don't show on instagram.com at all, so a message with {link} (there for readers
-    // on the web) keeps the button message, whose text the web shows.
-    const title = rule.link_text.trim();
-    const card = pic && !rule.link_text.includes(LINK_TOKEN) && title.length <= graph.CARD_TEXT_MAX
-      ? graph.cardMessage({
-          title,
-          subtitle: cardLine(pic.title || hostOf(rule.link_url)),
-          image_url: pic.image,
-          default_action: { type: "web_url", url },
-          buttons: [button],
-        })
-      : undefined;
+    if (rule.link_picture) {
+      const plain = { text: fallback };
+      if (!own || rule.link_text.includes(LINK_TOKEN) || !rule.link_text.trim()) return { primary: plain, fallback: plain };
+      return { primary: { text: url }, fallback: plain, after: { text: truncateUtf8(rule.link_text.trim(), 1000) } };
+    }
     return {
-      card,
-      cardKey: card ? `${pic!.image}|${title}` : undefined,
-      primary: graph.buttonMessage(text, [button]),
+      primary: graph.buttonMessage(text, [{ type: "web_url", url, title: rule.link_button }]),
       fallback: { text: fallback },
     };
   }
 
-  private firstMessage(rule: Rule, pic: LinkPicture | null): LinkMessages {
-    if (rule.flow !== "opener") return this.linkMessage(rule, null, pic);
+  /**
+   * Instagram reads a plain link while the message is being sent, to show the page's picture.
+   * A counted link must already lead to this page by then, so it's pointed here first.
+   */
+  private armLink(rule: Rule) {
+    if (rule.link_picture && rule.track_clicks) {
+      this.sql.exec(`UPDATE rules SET live_url = ? WHERE id = ? AND live_url IS NOT ?`, rule.link_url, rule.id, rule.link_url);
+    }
+  }
+
+  private firstMessage(rule: Rule): { primary: OutMessage; fallback: OutMessage } {
+    if (rule.flow !== "opener") return this.linkMessage(rule);
     return {
       primary: graph.buttonMessage(rule.opener_text || rule.link_text, [
         { type: "postback", title: rule.opener_button || "Send me the link", payload: `open:${rule.id}` },
@@ -910,40 +889,20 @@ export class AccountDO extends DurableObject<Env> {
    * `kind`: "dm" for a first DM (a private reply, inside the hourly limit), "msg" for a
    * message in a conversation the person opened (the link after a tap), which isn't.
    */
-  private async sendWithFallback(c: GraphCreds, to: graph.Recipient, m: LinkMessages, kind: "dm" | "msg", plainOnly = false, ruleId = 0) {
-    if (plainOnly) return { r: await this.send(c, to, m.fallback, kind), usedFallback: true, buttonRefused: false, cardRefused: false };
-    // A picture card Meta refused before (for this automation, with this picture and text, in
-    // this kind of message) isn't tried again: each refusal costs a send.
-    const refusedKey = `card_refused:${kind}:${ruleId}`;
-    let cardRefused = !!m.card && this.kv(refusedKey) === m.cardKey;
-    if (m.card && !cardRefused) {
-      const r = await this.send(c, to, m.card, kind);
-      if (r.ok || !cardTrouble(r.error)) return { r, usedFallback: false, buttonRefused: false, cardRefused: false };
-      this.setKv(refusedKey, m.cardKey ?? null);
-      cardRefused = true;
-      // The refused card used a slot. Only send the button message if the hour has room for it.
-      if (kind === "dm" && !this.dmRoom(Date.now())) {
-        return {
-          r: { ok: false as const, error: { ...r.error, kind: "unknown" as const, local: true, message: "Waiting for room in the hourly limit to send it without the picture." } },
-          usedFallback: false,
-          buttonRefused: false,
-          cardRefused,
-        };
-      }
-    }
+  private async sendWithFallback(c: GraphCreds, to: graph.Recipient, m: { primary: OutMessage; fallback: OutMessage }, kind: "dm" | "msg", plainOnly = false) {
+    if (plainOnly) return { r: await this.send(c, to, m.fallback, kind), usedFallback: true, buttonRefused: false };
     let r = await this.send(c, to, m.primary, kind);
-    if (r.ok || r.error.kind !== "template") return { r, usedFallback: false, buttonRefused: false, cardRefused };
+    if (r.ok || r.error.kind !== "template") return { r, usedFallback: false, buttonRefused: false };
     // The refused button used a slot. Only send the plain text if the hour has room for it.
     if (kind === "dm" && !this.dmRoom(Date.now())) {
       return {
         r: { ok: false as const, error: { ...r.error, kind: "unknown" as const, local: true, message: "Waiting for room in the hourly limit to send it as plain text." } },
         usedFallback: false,
         buttonRefused: true,
-        cardRefused,
       };
     }
     r = await this.send(c, to, m.fallback, kind);
-    return { r, usedFallback: true, buttonRefused: false, cardRefused };
+    return { r, usedFallback: true, buttonRefused: false };
   }
 
   /**
@@ -1095,8 +1054,8 @@ export class AccountDO extends DurableObject<Env> {
     // attempts > 0 means an earlier try had an unclear answer: requeues for a pause or
     // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
     const unclearBefore = ev.attempts > 0;
-    const pic = rule.flow === "opener" || ev.fallback === 1 ? null : await this.pictureFor(rule);
-    const { r, usedFallback, buttonRefused, cardRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule, pic), "dm", ev.fallback === 1, rule.id);
+    if (rule.flow === "direct") this.armLink(rule);
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
     if (!r.ok) {
       if (unclearBefore && r.error.kind === "permanent") {
@@ -1110,7 +1069,7 @@ export class AccountDO extends DurableObject<Env> {
     const plan = this.publicPlan(rule, Date.now());
     const like = rule.like_comment ? this.likePlan(c, Date.now()) : null;
     this.markSent(
-      ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : cardRefused ? "Sent without the picture (Meta refused the picture card)." : null,
+      ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null,
       plan && "skip" in plan ? plan.skip : null, like && like !== "go" ? like.skip : null,
     );
     this.setKv("backoff_ms", null);
@@ -1210,11 +1169,18 @@ export class AccountDO extends DurableObject<Env> {
     // A normal message can be duplicated by a retry, so only one retry here. It goes into a
     // conversation the person opened by tapping, so Meta's hourly limit on first DMs doesn't apply.
     const code = this.followupCode(rule, tap);
-    const pic = tap.fallback === 1 ? null : await this.pictureFor(rule);
-    const { r, usedFallback, buttonRefused, cardRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule, code, pic), "msg", tap.fallback === 1, rule.id);
+    const m = this.linkMessage(rule, code, true);
+    this.armLink(rule);
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, m, "msg", tap.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE taps SET fallback = 1 WHERE mid = ?`, tap.mid);
     if (!r.ok) return this.onFailure("taps", tap.mid, tap.attempts + 1, rule.id, r.error, 2);
-    this.finish("taps", tap.mid, "sent", usedFallback ? "Sent as plain text (Meta refused the button)." : cardRefused ? "Sent without the picture (Meta refused the picture card)." : null);
+    // The link went alone, so the message follows it. Once only: a failure here doesn't send the link again.
+    let note: string | null = usedFallback ? "Sent as plain text (Meta refused the button)." : null;
+    if (m.after && !usedFallback) {
+      const a = await this.send(c, { id: tap.user_id }, m.after, "msg");
+      if (!a.ok) note = `Link sent. The message after it didn't go out: ${a.error.message}`.slice(0, 300);
+    }
+    this.finish("taps", tap.mid, "sent", note);
     this.linkWentOut(rule);
     this.setKv("backoff_ms", null);
     return "next";
@@ -1782,41 +1748,12 @@ function newCode(): string {
 /** The rules as if none were pinned to a post: "would the words match anywhere?" */
 const anyPost = (rules: Rule[]): Rule[] => rules.map((r) => ({ ...r, media_id: null, media_alt_ids: [] }));
 
-interface LinkPicture { image: string; title: string | null }
-
-/** A message to send, from best to plainest: picture card (optional), button message, plain text. */
-interface LinkMessages { card?: OutMessage; cardKey?: string; primary: OutMessage; fallback: OutMessage }
-
-/**
- * Meta refused the card itself (its picture, its fields, the template), not the person or
- * the account: send the message without the picture instead. Errors about the person
- * ("No matching user found", a deleted comment) aren't the card's fault and don't count.
- */
-const cardTrouble = (e: GraphError) =>
-  e.kind === "template" ||
-  (e.kind === "permanent" && e.code === 100 &&
-    /image|url|element|title|subtitle|generic|default_action|picture|photo/i.test(e.message) &&
-    !/comment|recipient|user|window|expired|exist/i.test(e.message));
-
-/** The card's smaller line: up to 80 characters, cut between whole characters. */
-function cardLine(s: string): string {
-  const t = s.replace(/\s+/g, " ").trim();
-  if (t.length <= graph.CARD_TEXT_MAX) return t;
-  let out = "";
-  for (const ch of t) {
-    if (out.length + ch.length > graph.CARD_TEXT_MAX - 1) break;
-    out += ch;
-  }
-  return `${out.trimEnd()}…`;
+/** A short tag for a string (FNV-1a, base 36). Not secret: it only has to change when the string does. */
+function shortHash(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36);
 }
-
-const hostOf = (url: string) => {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return "";
-  }
-};
 
 /** Typed in a message, it becomes the link, so the link shows where buttons don't (instagram.com). */
 export const LINK_TOKEN = "{link}";

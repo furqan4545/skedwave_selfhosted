@@ -136,4 +136,6 @@ export const RULE = {
   link_url: "https://example.org/guide",
   link_button: "Open the guide",
   public_replies: ["Sent! Check your DMs"],
+  // The button message. Tests of the plain link with Instagram's picture turn this on.
+  link_picture: false,
 };

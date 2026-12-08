@@ -47,7 +47,9 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
   // When Meta refuses the button, the link goes out in plain text, and the whole DM must
   // fit in 1000 bytes. Leave the link room for a short message.
   else if (utf8.encode(link_url).length > 900) errors.link_url = "Use a shorter link, up to about 900 characters.";
-  const link_button = text(o.link_button, 20) ?? "";
+  const link_picture = o.link_picture === undefined ? true : !!o.link_picture;
+  // With the page's picture the link goes as plain text, with no button. The name is kept for when it's off.
+  const link_button = text(o.link_button, 20) || (link_picture ? "Open link" : "");
   if (!link_button) errors.link_button = "Name the button, up to 20 characters.";
   const track_clicks = o.track_clicks === undefined ? true : !!o.track_clicks;
   const followup = !!o.followup;
@@ -109,7 +111,7 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
       followup,
       followup_text,
       like_comment: !!o.like_comment,
-      link_picture: o.link_picture === undefined ? true : !!o.link_picture,
+      link_picture,
     },
   };
 }
