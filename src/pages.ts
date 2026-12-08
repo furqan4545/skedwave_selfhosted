@@ -162,6 +162,7 @@ export function privacyPage(n: string, env: Env): string {
 <li>Remember that we already answered, so you don't get the same message twice.</li>
 <li>Count how many messages were sent and links opened, without tracking you across other sites.</li>
 <li>If the message has a follow-up, send you one more message the first time you open its link, within a day of your tap.</li>
+<li>Like your comment, if the account chose to.</li>
 </ul>
 <p>We don't sell this information, share it with anyone else or use it for advertising.</p>
 <h2>How long we keep it</h2>

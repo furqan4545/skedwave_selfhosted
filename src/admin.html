@@ -289,6 +289,8 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .ig-c .ig-time, .ig-c .ig-meta { color: var(--ig-sub); font-size: 0.75rem; }
 .ig-c .ig-meta { font-weight: 600; margin-top: 0.25rem; }
 .ig-c .icon { font-size: 0.875rem; color: var(--ig-sub); margin-top: 0.75rem; }
+.ig-like.on .icon { color: #ff3040; fill: #ff3040; }
+@media (forced-colors: active) { .ig-like.on .icon { color: CanvasText; fill: CanvasText; } }
 
 /* DM thread */
 .ig-dm-head { flex: none; display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0.875rem 0.625rem 0.5rem; border-bottom: 1px solid var(--ig-line); }
@@ -399,7 +401,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     <p class="muted">Paste an access token from your Meta app. Skedwave finds the Instagram account it belongs to and turns on comment notifications for it.</p>
     <ol class="small">
       <li>In Meta Business Settings, open <strong>System users</strong> and generate a token for your app. Set it to never expire.</li>
-      <li>Give it <code>instagram_basic</code>, <code>instagram_manage_comments</code>, <code>instagram_manage_messages</code>, <code>pages_show_list</code>, <code>pages_manage_metadata</code>, <code>pages_read_engagement</code> and <code>business_management</code>.</li>
+      <li>Give it <code>instagram_basic</code>, <code>instagram_manage_comments</code>, <code>instagram_manage_messages</code>, <code>pages_show_list</code>, <code>pages_manage_metadata</code>, <code>pages_read_engagement</code> and <code>business_management</code>. To like comments, add <code>instagram_manage_engagement</code> too.</li>
       <li>Paste it below. It's encrypted before it's stored.</li>
     </ol>
     <form id="connect-form" novalidate>
@@ -634,6 +636,10 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
               <div><label for="f-track_clicks">Count link opens</label><p class="help" id="help-clicks">The link goes through this app first, in the button and wherever you typed {link}, so opens can be counted.</p></div>
               <input id="f-track_clicks" type="checkbox" role="switch" class="switch" aria-describedby="help-clicks">
             </div>
+            <div class="switch-row">
+              <div><label for="f-like_comment">Like their comment</label><p class="help" id="help-like"></p></div>
+              <input id="f-like_comment" type="checkbox" role="switch" class="switch" aria-describedby="help-like">
+            </div>
           </div>
         </fieldset>
 
@@ -662,8 +668,8 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
                 <div class="ig-comment-list">
                   <div class="ig-c">
                     <span class="ig-av" aria-hidden="true"></span>
-                    <div><p><b>someone</b> <span class="ig-time">1m</span></p><p id="pv-comment"></p><p class="ig-meta" aria-hidden="true">Reply</p></div>
-                    <span data-icon="heart"></span>
+                    <div><p><b>someone</b> <span class="ig-time">1m</span></p><p id="pv-comment"></p><p class="ig-meta" id="pv-comment-meta" aria-hidden="true">Reply</p></div>
+                    <span class="ig-like" id="pv-like"><span data-icon="heart"></span></span>
                   </div>
                   <div class="ig-c reply" id="pv-reply" hidden>
                     <span class="ig-av" data-pv-av aria-hidden="true"></span>
@@ -1192,7 +1198,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
             h("div", { class: "rule-title" }, h("h3", {}, name),
               draftOnly ? h("span", { class: "status" }, "Draft") : r.active ? null : h("span", { class: "status" }, "Off"),
               !draftOnly && r.draft ? h("span", { class: "status warn" }, "Draft not live") : null),
-            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "", r.flow === "opener" && r.followup ? " · Sends a follow-up" : "",
+            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "", r.flow === "opener" && r.followup ? " · Sends a follow-up" : "", r.like_comment ? " · Likes comments" : "",
               post ? [" · ", h("a", { class: "post-link", href: post, target: "_blank", rel: "noopener noreferrer", "aria-label": `View on Instagram, the post for “${truncate(name, 40)}” (opens in a new tab)` }, "View on Instagram", icon("external"))] : null),
             h("div", { class: "chips" }, words),
             h("p", { class: "stats" }, stats.join(" · ")),
@@ -1225,6 +1231,13 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     return kind === "skipped" ? `Public reply skipped: ${why}.` : `Public reply failed: ${why}`;
   }
 
+  function likeLine(s) {
+    if (s === "liked") return "Comment liked.";
+    const [kind, ...rest] = s.split(": ");
+    const why = rest.join(": ");
+    return kind === "skipped" ? `Like skipped: ${why}.` : `Couldn't like the comment: ${why}`;
+  }
+
   function renderActivity() {
     const items = state.ov.activity;
     const accId = state.current;
@@ -1239,6 +1252,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
           h("p", { class: "small muted" }, a.rule ? (a.kind === "tap" ? `Asked for the link from “${a.rule}”` : a.kind === "open" ? `Follow-up from “${a.rule}”` : `Matched “${a.rule}”`) : "Its automation was deleted."),
           a.detail ? h("p", { class: "small muted" }, a.detail) : null,
           a.public_status ? h("p", { class: "small muted" }, publicLine(a.public_status)) : null,
+          a.like_status ? h("p", { class: "small muted" }, likeLine(a.like_status)) : null,
         ),
         h("div", { class: "act-side" },
           badge(a.status),
@@ -1320,6 +1334,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       h("li", { class: "hook" }, h("span", {}, "DMs this hour"), h("span", {}, `${u.dm_hour} of ${l.dmPerHour}`)),
       h("li", { class: "hook" }, h("span", {}, "Public replies this hour"), h("span", {}, `${u.public_hour} of ${l.publicPerHour}`)),
       h("li", { class: "hook" }, h("span", {}, "Public replies today"), h("span", {}, `${u.public_day} of ${l.publicPerDay}`)),
+      ov.rules.some((r) => r.like_comment) ? h("li", { class: "hook" }, h("span", {}, "Comment likes this hour"), h("span", {}, `${u.like_hour} of ${l.likesPerHour}`)) : null,
       h("li", { class: "hook" }, h("span", {}, "Waiting to send"), h("span", {}, queuedText(u))),
     );
 
@@ -1374,7 +1389,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
   const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public", followup: "f-followup", followup_text: "f-followup_text" };
 
   const nameOf = (r) => r.name || "Untitled draft";
-  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true, followup: false, followup_text: "" };
+  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true, followup: false, followup_text: "", like_comment: false };
 
   /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
   const keyOf = (el) => (!el ? null : el.dataset && el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : el.id ? "#" + CSS.escape(el.id) : null);
@@ -1415,6 +1430,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     F("track_clicks").checked = r.track_clicks;
     // What the follow-up switch is set to. It shows off while Ask first or counting opens is off, and comes back with them.
     ed.followupWanted = !!r.followup;
+    F("like_comment").checked = !!r.like_comment;
     F("followup_text").value = r.followup_text || "";
     setRadio("scope", r.media_id || reuse ? "one" : "any");
     setRadio("match_mode", r.match_mode);
@@ -1467,6 +1483,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       once_per_user: F("once_per_user").checked,
       followup: F("followup").checked,
       followup_text: F("followup_text").value,
+      like_comment: F("like_comment").checked,
     };
   }
 
@@ -1511,6 +1528,11 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     $("#link-button-help").textContent = opener
       ? "Buttons show in the Instagram app. People on instagram.com can't tap the first button, so they don't get this message."
       : "Buttons show in the Instagram app, not on instagram.com. To reach people on the web too, add {link} to the message.";
+    // Meta allows likes only through Facebook login (an account with a Page).
+    const acc = currentAccount();
+    $("#help-like").textContent = acc && acc.mode === "instagram"
+      ? "Only for accounts connected through a Facebook Page. This one uses Instagram login, so its comments aren't liked."
+      : "Likes the comment once the DM goes out. Instagram doesn't allow liking comments from private accounts. Needs instagram_manage_engagement on your token (see Setup).";
     // A follow-up needs the conversation a tap opens, and a counted link to know it was opened.
     const track = F("track_clicks").checked, canFollow = opener && track;
     F("followup").disabled = !canFollow;
@@ -1549,6 +1571,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
   F("followup_text").addEventListener("input", () => { followupCheck(); counters(); preview(); });
   // Counting opens changes the link the message shows, and whether a follow-up can be sent.
   F("track_clicks").addEventListener("change", () => { clearError("followup"); sync(); });
+  F("like_comment").addEventListener("change", () => { showScreen("comments"); preview(); });
   F("followup").addEventListener("change", () => { ed.followupWanted = F("followup").checked; clearError("followup"); clearError("followup_text"); sync(); });
 
   /** Public replies: say as you type when there are too many or one is too long, instead of dropping them on save. */
@@ -1696,6 +1719,8 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     const a = currentAccount();
     previewFrame(a);
     $("#pv-comment").textContent = v.match_mode === "any" ? "Love this!" : (v.keywords[0] || "LINK");
+    $("#pv-like").classList.toggle("on", v.like_comment);
+    $("#pv-comment-meta").textContent = v.like_comment ? "1 like   Reply" : "Reply";
     $("#pv-reply").hidden = !v.public_replies.length;
     $("#pv-reply-text").textContent = v.public_replies[0] || "";
     const me = (a && a.username) || "you";
@@ -1753,7 +1778,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     if (name === "dm") pinThread();
   }
   $$('#editor input[name="pv_screen"]').forEach((r) => r.addEventListener("change", () => showScreen(r.value)));
-  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm", "f-followup": "dm", "f-followup_text": "dm" };
+  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-like_comment": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm", "f-followup": "dm", "f-followup_text": "dm" };
   $("#editor").addEventListener("focusin", (e) => {
     const name = SCREEN_FOR[e.target.id] || (e.target.name === "match_mode" ? "comments" : e.target.name === "flow" ? "dm" : null);
     if (name && radio("pv_screen") !== name) showScreen(name);

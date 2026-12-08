@@ -18,6 +18,8 @@ export interface Env {
   DM_PER_HOUR?: string;       // First DMs (private replies) per hour, per account. Meta allows 750. Tap links don't count.
   PUBLIC_REPLIES_PER_HOUR?: string;
   PUBLIC_REPLIES_PER_DAY?: string;
+  LIKES_PER_HOUR?: string;     // Comment likes, per account. Meta locks likes for an hour past 50 in 5 seconds.
+  LIKES_PER_DAY?: string;
   OWNER_NAME?: string;        // Shown on the privacy page Meta requires.
   CONTACT_EMAIL?: string;     // Shown on the privacy page Meta requires.
   GRAPH_BASE_OVERRIDE?: string; // Tests only: send Graph calls somewhere else.
@@ -53,6 +55,8 @@ export interface Rule {
   /** flow=opener with track_clicks: one more message the first time they open the link. */
   followup: boolean;
   followup_text: string | null; // kept while the switch is off, so turning it back on loses nothing
+  /** Like the comment once the DM has gone out. Facebook login only; not comments from private accounts. */
+  like_comment: boolean;
   /** False for an automation saved only as a draft: it has never gone live and can't be turned on until it does. */
   published?: boolean;
   /** Edits saved as a draft of a live automation. The live version keeps answering until Go live. */
@@ -111,6 +115,8 @@ export interface Limits {
   dmPerHour: number;
   publicPerHour: number;
   publicPerDay: number;
+  likesPerHour: number;
+  likesPerDay: number;
 }
 
 export function limitsFrom(env: Env): Limits {
@@ -122,5 +128,7 @@ export function limitsFrom(env: Env): Limits {
     dmPerHour: n(env.DM_PER_HOUR, 750),
     publicPerHour: n(env.PUBLIC_REPLIES_PER_HOUR, 15),
     publicPerDay: n(env.PUBLIC_REPLIES_PER_DAY, 100),
+    likesPerHour: n(env.LIKES_PER_HOUR, 100),
+    likesPerDay: n(env.LIKES_PER_DAY, 1000),
   };
 }

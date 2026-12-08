@@ -21,10 +21,10 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 /** "dm": a first DM, a private reply to a comment (Meta caps these per hour). "msg": a message in a conversation the person opened, like the link after a tap. */
-type SendKind = "dm" | "msg" | "public";
+type SendKind = "dm" | "msg" | "public" | "like";
 const MAX_ITEMS_PER_RUN = 100;         // rows looked at per alarm run (sends and cheap skips)
 const SUBREQUESTS_PER_RUN = 45;        // Workers Free allows 50 outbound calls per invocation
-const CALLS_PER_ITEM = 5;              // worst case for one comment: Page route, account route, plain-text retry, public reply
+const CALLS_PER_ITEM = 6;              // worst case for one comment: Page route, account route, plain-text retry, public reply, like
 const PRIVATE_REPLY_MAX_AGE = 6.5 * DAY; // Meta allows a private reply within 7 days
 const TAP_MAX_AGE = 23 * HOUR;          // follow-ups must land inside the 24h window
 const STUCK_AFTER = 5 * MINUTE;         // a "sending" row older than this was interrupted
@@ -139,6 +139,11 @@ const MIGRATIONS: string[][] = [
     // "Has this person had this follow-up already?" reads only their rows.
     `CREATE INDEX followups_person ON followups(user_id, rule_id)`,
   ],
+  [
+    // Like the comment once the DM has gone out. like_status says how that went, like public_status.
+    `ALTER TABLE rules ADD COLUMN like_comment INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE events ADD COLUMN like_status TEXT`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -149,13 +154,13 @@ interface RuleRow extends Record<string, SqlStorageValue> {
   media_caption: string | null; media_alt_ids: string; match_mode: string; keywords: string; public_replies: string; flow: string;
   opener_text: string | null; opener_button: string | null; link_text: string; link_url: string; link_button: string;
   track_clicks: number; once_per_user: number; created_at: number; updated_at: number; live_url: string | null;
-  draft: string | null; published: number; followup: number; followup_text: string | null;
+  draft: string | null; published: number; followup: number; followup_text: string | null; like_comment: number;
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
   comment_id: string; rule_id: number; media_id: string | null; original_media_id: string | null; user_id: string; username: string | null; text: string | null;
   status: string; detail: string | null; attempts: number; next_at: number; dm_mid: string | null; fallback: number;
-  public_reply_id: string | null; public_status: string | null; created_at: number; updated_at: number;
+  public_reply_id: string | null; public_status: string | null; created_at: number; updated_at: number; like_status: string | null;
 }
 
 interface TapRow extends Record<string, SqlStorageValue> {
@@ -220,6 +225,7 @@ function toRule(r: RuleRow): Rule {
     track_clicks: !!r.track_clicks,
     once_per_user: !!r.once_per_user,
     followup: !!r.followup,
+    like_comment: !!r.like_comment,
   };
 }
 
@@ -990,7 +996,70 @@ export class AccountDO extends DurableObject<Env> {
     const plan = this.publicPlan(rule, Date.now());
     this.markSent(ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null, plan && "skip" in plan ? plan.skip : null);
     this.setKv("backoff_ms", null);
-    return plan && "text" in plan ? this.publicReply(ev, plan.text, c) : "next";
+    const outcome = plan && "text" in plan ? await this.publicReply(ev, plan.text, c) : "next";
+    return outcome === "next" && rule.like_comment ? this.likeComment(ev, c) : outcome;
+  }
+
+  /**
+   * Like the comment, once its DM has gone out. Best effort and capped, never retried, like
+   * the public reply. A refusal for permissions or speed stops likes for a while rather than
+   * failing on every comment. Returns "stop" when Meta restricts the account.
+   */
+  private async likeComment(ev: EventRow, c: GraphCreds): Promise<"stop" | "next"> {
+    const now = Date.now();
+    const set = (status: string) => this.sql.exec(`UPDATE events SET like_status = ? WHERE comment_id = ?`, status, ev.comment_id);
+    if (!graph.canLike(c)) {
+      set("skipped: Instagram allows likes only for accounts connected through a Facebook Page");
+      return "next";
+    }
+    if (this.num("like_paused_until") > now) {
+      set(`skipped: ${this.kv("like_pause_reason") ?? "likes are paused for a while"}`);
+      return "next";
+    }
+    const limits = limitsFrom(this.env);
+    if (this.countSends("like", now - HOUR) >= limits.likesPerHour || this.countSends("like", now - DAY) >= limits.likesPerDay) {
+      set("skipped: like limit reached");
+      return "next";
+    }
+    this.calls++;
+    const r = await graph.likeComment(c, ev.comment_id);
+    this.logSend("like", r);
+    if (r.ok) {
+      set("liked");
+      return "next";
+    }
+    const holdLikes = (ms: number, reason: string) => {
+      this.setKv("like_paused_until", now + ms);
+      this.setKv("like_pause_reason", reason);
+    };
+    switch (r.error.kind) {
+      case "token":
+        set("failed: the access token stopped working");
+        holdLikes(HOUR, "the access token stopped working");
+        return "next";
+      case "permission": {
+        // One refusal may be about this comment (a private account's can't be liked). Several
+        // in a few minutes mean the token can't like at all: stop trying for an hour.
+        set(`failed: ${r.error.message}`);
+        const refused = this.sql.exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'like' AND err = 'permission' AND created_at > ?`, now - 10 * MINUTE,
+        ).one().n;
+        if (refused >= 3) holdLikes(HOUR, "the access token can't like comments. Add instagram_manage_engagement to it and connect again");
+        return "next";
+      }
+      case "throttle":
+        set("failed: Meta asked to slow down");
+        holdLikes(HOUR, "Meta asked to slow down");
+        return "next";
+      case "blocked":
+        set("failed: Meta restricted it as possible spam");
+        holdLikes(DAY, "Meta restricted a like as possible spam");
+        this.pause("blocked", DAY, "Meta restricted a comment like as possible spam. Paused 24 h to protect the account.");
+        return "stop";
+      default:
+        set(`failed: ${r.error.message}`);
+        return "next";
+    }
   }
 
   private async deliverTap(tap: TapRow, c: GraphCreds): Promise<"stop" | "next"> {
@@ -1271,6 +1340,7 @@ export class AccountDO extends DurableObject<Env> {
       ...events.map((e) => ({
         kind: "comment" as const, id: e.comment_id, at: e.created_at, updated_at: e.updated_at, username: e.username, user_id: e.user_id,
         text: e.text, rule: ruleName.get(e.rule_id) ?? null, status: e.status, detail: e.detail, public_status: e.public_status,
+        like_status: e.like_status,
       })),
       ...taps.map((t) => ({
         kind: "tap" as const, id: t.mid, at: t.created_at, updated_at: t.updated_at, username: null, user_id: t.user_id,
@@ -1309,6 +1379,7 @@ export class AccountDO extends DurableObject<Env> {
         dm_hour: this.dmUsed(now),
         public_hour: this.countSends("public", now - HOUR),
         public_day: this.countSends("public", now - DAY),
+        like_hour: this.countSends("like", now - HOUR),
         queued,
         queued_more: queued >= QUEUE_COUNT_CAP,
       },
@@ -1370,10 +1441,10 @@ export class AccountDO extends DurableObject<Env> {
     const cols = [
       r.name, r.active ? 1 : 0, r.media_id, r.media_permalink, r.media_thumb, r.media_caption, JSON.stringify(altIds), r.match_mode,
       JSON.stringify(r.keywords), JSON.stringify(r.public_replies), r.flow, r.opener_text, r.opener_button,
-      r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0, r.followup ? 1 : 0, r.followup_text,
+      r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0, r.followup ? 1 : 0, r.followup_text, r.like_comment ? 1 : 0,
     ];
     // Going live publishes the automation and replaces any draft it had.
-    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, published, draft`;
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, like_comment, published, draft`;
     cols.push(1, null);
     let ruleId: number;
     if (id) {
@@ -1405,11 +1476,11 @@ export class AccountDO extends DurableObject<Env> {
         return { ok: true, id, unchanged };
       }
     }
-    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, published, draft`;
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, like_comment, published, draft`;
     const cols = [
       d.name, 0, d.media_id, d.media_permalink, d.media_thumb, d.media_caption, d.match_mode, JSON.stringify(d.keywords),
       JSON.stringify(d.public_replies), d.flow, d.opener_text, d.opener_button, d.link_text, d.link_url, d.link_button,
-      d.track_clicks ? 1 : 0, d.once_per_user ? 1 : 0, d.followup ? 1 : 0, d.followup_text, 0, null,
+      d.track_clicks ? 1 : 0, d.once_per_user ? 1 : 0, d.followup ? 1 : 0, d.followup_text, d.like_comment ? 1 : 0, 0, null,
     ];
     const ruleId = id ? (this.updateRule(names, cols, now, id, "published = 0") ? id : 0) : this.insertRule(names, cols, now);
     if (!ruleId) return { ok: false, errors: { name: "This automation no longer exists." } };
@@ -1529,6 +1600,8 @@ export class AccountDO extends DurableObject<Env> {
     this.setKv("blocked_reason", null);
     this.setKv("backoff_ms", null);
     this.setKv("public_paused_until", null);
+    this.setKv("like_paused_until", null);
+    this.setKv("like_pause_reason", null);
     await this.release(now);
     return { ok: true };
   }

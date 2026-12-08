@@ -1116,3 +1116,42 @@ describe("follow-up after the link is opened", () => {
     expect(rule).toMatchObject({ followup: false, followup_text: ASK.followup_text, draft: null });
   });
 });
+
+describe("liking the comment", () => {
+  it("likes the comment once its DM has gone out, and only when asked to", async () => {
+    const { g, cookie, ruleId } = await setup("1701", { ...RULE, like_comment: true });
+    await postWebhook(commentHook("1701", { id: "C1", text: "link", from: "U1" }));
+    await postWebhook(commentHook("1701", { id: "C2", text: "hello", from: "U2" })); // no keyword: no DM, no like
+    await drain("1701");
+    expect(g.sends()).toHaveLength(1);
+    expect(g.likes()).toHaveLength(1);
+    expect(g.likes()[0]).toMatchObject({ host: "graph.facebook.com", path: "/1701/likes" });
+    expect(g.likes()[0].query.get("comment_id")).toBe("C1");
+    let ov = (await api(cookie, "GET", "/accounts/1701/overview")).data;
+    expect(ov.activity.find((a: any) => a.id === "C1")).toMatchObject({ status: "sent", like_status: "liked" });
+    expect(ov.rules[0].like_comment).toBe(true);
+    // Turned off: the next comment is answered but not liked.
+    expect((await api(cookie, "PUT", `/accounts/1701/rules/${ruleId}`, { ...RULE, like_comment: false })).status).toBe(200);
+    await postWebhook(commentHook("1701", { id: "C3", text: "link", from: "U3" }));
+    await drain("1701");
+    expect(g.sends()).toHaveLength(2);
+    expect(g.likes()).toHaveLength(1);
+    ov = (await api(cookie, "GET", "/accounts/1701/overview")).data;
+    expect(ov.activity.find((a: any) => a.id === "C3").like_status).toBeNull();
+  });
+
+  it("stops trying for an hour when the token keeps being refused, and the DMs carry on", async () => {
+    const { g, cookie } = await setup("1702", { ...RULE, like_comment: true }, (c) =>
+      c.path === "/1702/likes" ? { status: 403, body: { error: { code: 200, message: "Requires instagram_manage_engagement permission" } } } : undefined,
+    );
+    for (let i = 1; i <= 4; i++) await postWebhook(commentHook("1702", { id: `C${i}`, text: "link", from: `U${i}` }));
+    await drain("1702");
+    expect(g.sends()).toHaveLength(4);
+    expect(g.likes()).toHaveLength(3);
+    const ov = (await api(cookie, "GET", "/accounts/1702/overview")).data;
+    expect(ov.status.paused_until).toBeNull();
+    const fourth = ov.activity.find((a: any) => a.id === "C4");
+    expect(fourth.status).toBe("sent");
+    expect(fourth.like_status).toMatch(/^skipped: .*instagram_manage_engagement/);
+  });
+});

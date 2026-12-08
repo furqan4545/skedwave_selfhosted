@@ -150,6 +150,14 @@ export function sendMessage(c: GraphCreds, recipient: Recipient, message: OutMes
   );
 }
 
+/** Liking comments is in the Instagram API with Facebook login only. */
+export const canLike = (c: GraphCreds) => c.mode === "unified";
+
+/** Like a comment as the account. Needs instagram_manage_engagement. Liking it twice changes nothing. */
+export function likeComment(c: GraphCreds, commentId: string) {
+  return call<{ success?: boolean }>(c, c.token, "POST", `${c.igId}/likes`, { query: { comment_id: commentId }, timeoutMs: 25_000 });
+}
+
 /** Public reply under a comment. */
 export function replyToComment(c: GraphCreds, commentId: string, text: string) {
   return call<{ id?: string }>(c, c.token, "POST", `${commentId}/replies`, { query: { message: text }, timeoutMs: 25_000 });

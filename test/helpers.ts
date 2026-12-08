@@ -39,6 +39,7 @@ export function fakeGraph(opts: { igId: string; pageId?: string | null; username
     if (c.path === `/${igId}/subscribed_apps`) return { body: { data: [{ id: "APP1", name: "Skedwave", subscribed_fields: ["comments", "messages"] }] } };
     if (c.method === "POST" && c.path.endsWith("/messages")) return { body: { recipient_id: "R", message_id: `mid.${++n}` } };
     if (c.method === "POST" && c.path.endsWith("/replies")) return { body: { id: `reply${++n}` } };
+    if (c.method === "POST" && c.path === `/${igId}/likes`) return { body: { success: true } };
     if (c.path === `/${igId}/media`) {
       return { body: { data: [{ id: "M1", caption: "My reel", media_product_type: "REELS", thumbnail_url: "https://cdn.example/t.jpg", permalink: "https://www.instagram.com/reel/x", timestamp: "2026-12-01T00:00:00+0000" }] } };
     }
@@ -66,6 +67,7 @@ export function fakeGraph(opts: { igId: string; pageId?: string | null; username
     spy,
     sends: () => calls.filter((c) => c.method === "POST" && c.path.endsWith("/messages")),
     replies: () => calls.filter((c) => c.method === "POST" && c.path.endsWith("/replies")),
+    likes: () => calls.filter((c) => c.method === "POST" && c.path.endsWith("/likes")),
   };
 }
 

@@ -108,6 +108,7 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
       once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
       followup,
       followup_text,
+      like_comment: !!o.like_comment,
     },
   };
 }
@@ -142,6 +143,7 @@ export function cleanDraft(input: unknown): RuleDraft {
     once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
     followup: !!o.followup,
     followup_text: text(o.followup_text, 1000) || null,
+    like_comment: !!o.like_comment,
   };
 }
 
@@ -154,7 +156,7 @@ export function sameAsLive(d: RuleDraft, live: RuleDraft): boolean {
   const shape = (x: RuleDraft) => [
     x.name, x.media_id, x.match_mode, x.match_mode === "any" ? [] : x.keywords, x.public_replies, x.flow,
     x.flow === "opener" ? x.opener_text || null : null, x.flow === "opener" ? x.opener_button || null : null,
-    x.link_text, x.link_url, x.link_button, x.track_clicks, x.once_per_user, x.followup, x.followup_text || null,
+    x.link_text, x.link_url, x.link_button, x.track_clicks, x.once_per_user, x.followup, x.followup_text || null, x.like_comment,
   ];
   return JSON.stringify(shape(d)) === JSON.stringify(shape(live));
 }

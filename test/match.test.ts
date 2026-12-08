@@ -6,7 +6,7 @@ const rule = (over: Partial<Rule>): Rule => ({
   id: 1, name: "r", active: true, media_id: null, media_permalink: null, media_thumb: null, media_caption: null, media_alt_ids: [],
   match_mode: "word", keywords: ["link"], public_replies: [], flow: "direct", opener_text: null, opener_button: null,
   link_text: "t", link_url: "https://example.com", link_button: "Open", track_clicks: true, once_per_user: true,
-  followup: false, followup_text: null, created_at: 0, updated_at: 0, ...over,
+  followup: false, followup_text: null, like_comment: false, created_at: 0, updated_at: 0, ...over,
 });
 
 describe("normalize", () => {
