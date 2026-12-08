@@ -287,7 +287,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .ig-c.reply .ig-av { width: 1.5rem; height: 1.5rem; font-size: 0.6875rem; }
 .ig-c p { overflow-wrap: anywhere; }
 .ig-c .ig-time, .ig-c .ig-meta { color: var(--ig-sub); font-size: 0.75rem; }
-.ig-c .ig-meta { font-weight: 600; margin-top: 0.25rem; }
+.ig-c .ig-meta { font-weight: 600; margin-top: 0.25rem; display: flex; gap: 0.75rem; }
 .ig-c .icon { font-size: 0.875rem; color: var(--ig-sub); margin-top: 0.75rem; }
 .ig-like.on .icon { color: #ff3040; fill: #ff3040; }
 @media (forced-colors: active) { .ig-like.on .icon { color: CanvasText; fill: CanvasText; } }
@@ -856,6 +856,8 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
    */
   const acc = (p = "", id = state.current) => `/accounts/${encodeURIComponent(id)}${p}`;
   const currentAccount = () => state.accounts.find((a) => a.id === state.current);
+  /** Meta lets only accounts connected through a Facebook Page (Facebook login) like comments. */
+  const canLikeOn = (a) => !a || a.mode !== "instagram";
 
   /* ----------------------------------------------------------- accounts */
   async function loadAccounts(selectId) {
@@ -1198,7 +1200,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
             h("div", { class: "rule-title" }, h("h3", {}, name),
               draftOnly ? h("span", { class: "status" }, "Draft") : r.active ? null : h("span", { class: "status" }, "Off"),
               !draftOnly && r.draft ? h("span", { class: "status warn" }, "Draft not live") : null),
-            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "", r.flow === "opener" && r.followup ? " · Sends a follow-up" : "", r.like_comment ? " · Likes comments" : "",
+            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "", r.flow === "opener" && r.followup ? " · Sends a follow-up" : "", r.like_comment && canLikeOn(currentAccount()) ? " · Likes comments" : "",
               post ? [" · ", h("a", { class: "post-link", href: post, target: "_blank", rel: "noopener noreferrer", "aria-label": `View on Instagram, the post for “${truncate(name, 40)}” (opens in a new tab)` }, "View on Instagram", icon("external"))] : null),
             h("div", { class: "chips" }, words),
             h("p", { class: "stats" }, stats.join(" · ")),
@@ -1334,7 +1336,11 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       h("li", { class: "hook" }, h("span", {}, "DMs this hour"), h("span", {}, `${u.dm_hour} of ${l.dmPerHour}`)),
       h("li", { class: "hook" }, h("span", {}, "Public replies this hour"), h("span", {}, `${u.public_hour} of ${l.publicPerHour}`)),
       h("li", { class: "hook" }, h("span", {}, "Public replies today"), h("span", {}, `${u.public_day} of ${l.publicPerDay}`)),
-      ov.rules.some((r) => r.like_comment) ? h("li", { class: "hook" }, h("span", {}, "Comment likes this hour"), h("span", {}, `${u.like_hour} of ${l.likesPerHour}`)) : null,
+      ...(ov.rules.some((r) => r.like_comment) && canLikeOn(a) ? [
+        h("li", { class: "hook" }, h("span", {}, "Comment likes this hour"), h("span", {}, `${u.like_hour} of ${l.likesPerHour}`)),
+        h("li", { class: "hook" }, h("span", {}, "Comment likes today"), h("span", {}, `${u.like_day} of ${l.likesPerDay}`)),
+        s.likes_paused_until ? h("li", { class: "hook" }, h("span", {}, "Comment likes paused"), h("span", {}, "Until ", when(s.likes_paused_until), `: ${s.likes_pause_reason}.`)) : null,
+      ] : []),
       h("li", { class: "hook" }, h("span", {}, "Waiting to send"), h("span", {}, queuedText(u))),
     );
 
@@ -1382,7 +1388,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
 
   /* ------------------------------------------------------------- editor */
   /** `session` changes each time the editor opens, so a save that finishes later can tell it's no longer wanted. `saving` stops a second save while one is on its way. */
-  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false, followupWanted: false };
+  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false, followupWanted: false, likeWanted: false };
   const F = (id) => $("#f-" + id);
   const radio = (name) => { const r = $(`#editor input[name="${name}"]:checked`); return r ? r.value : null; };
   const setRadio = (name, value) => { const r = $(`#editor input[name="${name}"][value="${value}"]`); if (r) r.checked = true; };
@@ -1430,7 +1436,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     F("track_clicks").checked = r.track_clicks;
     // What the follow-up switch is set to. It shows off while Ask first or counting opens is off, and comes back with them.
     ed.followupWanted = !!r.followup;
-    F("like_comment").checked = !!r.like_comment;
+    ed.likeWanted = !!r.like_comment;
     F("followup_text").value = r.followup_text || "";
     setRadio("scope", r.media_id || reuse ? "one" : "any");
     setRadio("match_mode", r.match_mode);
@@ -1529,10 +1535,12 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       ? "Buttons show in the Instagram app. People on instagram.com can't tap the first button, so they don't get this message."
       : "Buttons show in the Instagram app, not on instagram.com. To reach people on the web too, add {link} to the message.";
     // Meta allows likes only through Facebook login (an account with a Page).
-    const acc = currentAccount();
-    $("#help-like").textContent = acc && acc.mode === "instagram"
-      ? "Only for accounts connected through a Facebook Page. This one uses Instagram login, so its comments aren't liked."
-      : "Likes the comment once the DM goes out. Instagram doesn't allow liking comments from private accounts. Needs instagram_manage_engagement on your token (see Setup).";
+    const canLike = canLikeOn(currentAccount());
+    F("like_comment").disabled = !canLike;
+    F("like_comment").checked = canLike && ed.likeWanted;
+    $("#help-like").textContent = !canLike
+      ? "Only for accounts connected through a Facebook Page. This one uses Instagram login."
+      : "Likes the comment once the DM goes out. Instagram doesn't allow liking comments from private accounts. Needs the instagram_manage_engagement permission: add it in your Meta app, then connect the account again.";
     // A follow-up needs the conversation a tap opens, and a counted link to know it was opened.
     const track = F("track_clicks").checked, canFollow = opener && track;
     F("followup").disabled = !canFollow;
@@ -1571,7 +1579,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
   F("followup_text").addEventListener("input", () => { followupCheck(); counters(); preview(); });
   // Counting opens changes the link the message shows, and whether a follow-up can be sent.
   F("track_clicks").addEventListener("change", () => { clearError("followup"); sync(); });
-  F("like_comment").addEventListener("change", () => { showScreen("comments"); preview(); });
+  F("like_comment").addEventListener("change", () => { ed.likeWanted = F("like_comment").checked; showScreen("comments"); preview(); });
   F("followup").addEventListener("change", () => { ed.followupWanted = F("followup").checked; clearError("followup"); clearError("followup_text"); sync(); });
 
   /** Public replies: say as you type when there are too many or one is too long, instead of dropping them on save. */
@@ -1720,7 +1728,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     previewFrame(a);
     $("#pv-comment").textContent = v.match_mode === "any" ? "Love this!" : (v.keywords[0] || "LINK");
     $("#pv-like").classList.toggle("on", v.like_comment);
-    $("#pv-comment-meta").textContent = v.like_comment ? "1 like   Reply" : "Reply";
+    $("#pv-comment-meta").replaceChildren(...(v.like_comment ? [h("span", {}, "1 like"), h("span", {}, "Reply")] : [h("span", {}, "Reply")]));
     $("#pv-reply").hidden = !v.public_replies.length;
     $("#pv-reply-text").textContent = v.public_replies[0] || "";
     const me = (a && a.username) || "you";

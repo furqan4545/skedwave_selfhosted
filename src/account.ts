@@ -242,6 +242,8 @@ export class AccountDO extends DurableObject<Env> {
    * against the daily read quota during a burst. Lost on eviction, which only means one recount.
    */
   private dmCount: { at: number; n: number } | null = null;
+  /** Running counts for usedIn, by "kind:span". */
+  private sendCounts = new Map<string, { at: number; n: number }>();
   /** While the hourly budget is full: when its next slot frees. No comment's DM can go out before then (a tap's link can). */
   private slotFreeAt = 0;
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
@@ -399,6 +401,30 @@ export class AccountDO extends DurableObject<Env> {
       if (this.dmCount) this.dmCount.n++;
       this.slotFreeAt = 0;
     }
+    for (const [key, c] of this.sendCounts) if (key.startsWith(`${kind}:`)) c.n++;
+  }
+
+  /**
+   * Sends of one kind in the last `span` ms, counted in full once and then kept up to date
+   * like dmUsed: logSend adds each new one, and only rows that aged out since the last look
+   * are read. Lost on eviction, which means one recount.
+   */
+  private usedIn(kind: SendKind, span: number, now: number): number {
+    const key = `${kind}:${span}`;
+    const c = this.sendCounts.get(key);
+    if (!c) {
+      const n = this.countSends(kind, now - span);
+      this.sendCounts.set(key, { at: now, n });
+      return n;
+    }
+    if (now > c.at) {
+      const aged = this.sql.exec<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM sends WHERE kind = ? AND created_at > ? AND created_at <= ?`, kind, c.at - span, now - span,
+      ).one().n;
+      c.at = now;
+      c.n = Math.max(0, c.n - aged);
+    }
+    return c.n;
   }
 
   private wasServed(ruleId: number, userId: string): boolean {
@@ -514,7 +540,13 @@ export class AccountDO extends DurableObject<Env> {
     // Discovery just used this token successfully, so it works.
     this.setHealth({ token: "ok", token_detail: undefined, checked_at: now });
     const sub = await this.resubscribe();
-    // A new token clears a pause caused by the old one.
+    // A new token clears a pause caused by the old one, and a hold on likes for the same reasons.
+    this.setKv("token_set_at", now);
+    if (this.kv("like_pause_kind") === "token" || this.kv("like_pause_kind") === "permission") {
+      this.setKv("like_paused_until", null);
+      this.setKv("like_pause_kind", null);
+      this.setKv("like_pause_reason", null);
+    }
     if (this.kv("pause_kind") === "token" || this.kv("pause_kind") === "permission") await this.liftPause(Date.now());
     return sub;
   }
@@ -918,12 +950,12 @@ export class AccountDO extends DurableObject<Env> {
     }
   }
 
-  /** `publicStatus` is written in the same update, so a skipped public reply costs no extra row. */
-  private markSent(ev: EventRow, rule: Rule, mid: string | null, usedFallback: boolean, detail: string | null, publicStatus: string | null = null) {
+  /** `publicStatus` and `likeStatus` are written in the same update, so a skip costs no extra row. */
+  private markSent(ev: EventRow, rule: Rule, mid: string | null, usedFallback: boolean, detail: string | null, publicStatus: string | null = null, likeStatus: string | null = null) {
     const now = Date.now();
     this.sql.exec(
-      `UPDATE events SET status = 'sent', detail = ?, dm_mid = ?, fallback = ?, public_status = COALESCE(?, public_status), updated_at = ? WHERE comment_id = ?`,
-      detail, mid, usedFallback ? 1 : 0, publicStatus, now, ev.comment_id,
+      `UPDATE events SET status = 'sent', detail = ?, dm_mid = ?, fallback = ?, public_status = COALESCE(?, public_status), like_status = COALESCE(?, like_status), updated_at = ? WHERE comment_id = ?`,
+      detail, mid, usedFallback ? 1 : 0, publicStatus, likeStatus, now, ev.comment_id,
     );
     this.sql.exec(`INSERT INTO served (rule_id, user_id, at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, rule.id, ev.user_id, now);
     this.bump(rule.id, "dms");
@@ -994,10 +1026,34 @@ export class AccountDO extends DurableObject<Env> {
       return this.onFailure("events", ev.comment_id, ev.attempts + 1, rule.id, r.error, 3);
     }
     const plan = this.publicPlan(rule, Date.now());
-    this.markSent(ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null, plan && "skip" in plan ? plan.skip : null);
+    const like = rule.like_comment ? this.likePlan(c, Date.now()) : null;
+    this.markSent(
+      ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null,
+      plan && "skip" in plan ? plan.skip : null, like && like !== "go" ? like.skip : null,
+    );
     this.setKv("backoff_ms", null);
     const outcome = plan && "text" in plan ? await this.publicReply(ev, plan.text, c) : "next";
-    return outcome === "next" && rule.like_comment ? this.likeComment(ev, c) : outcome;
+    return outcome === "next" && like === "go" ? this.likeComment(ev, c) : outcome;
+  }
+
+  /**
+   * Should this comment be liked? "go", or why not, decided before the DM's row is written
+   * so a skip costs no extra row. Cheap: no counting past what's already in memory.
+   */
+  private likePlan(c: GraphCreds, now: number): "go" | { skip: string } {
+    if (!graph.canLike(c)) return { skip: "skipped: Instagram allows likes only for accounts connected through a Facebook Page" };
+    if (this.num("like_paused_until") > now) return { skip: `skipped: ${this.kv("like_pause_reason") ?? "likes are paused for a while"}` };
+    const limits = limitsFrom(this.env);
+    if (this.usedIn("like", HOUR, now) >= limits.likesPerHour) return { skip: "skipped: hourly like limit reached" };
+    if (this.usedIn("like", DAY, now) >= limits.likesPerDay) return { skip: "skipped: daily like limit reached" };
+    return "go";
+  }
+
+  /** Stop liking for a while. `kind` says whether a new token ends it (token, permission) or not. */
+  private holdLikes(kind: "token" | "permission" | "throttle" | "blocked" | "unknown", ms: number, reason: string) {
+    this.setKv("like_paused_until", Date.now() + ms);
+    this.setKv("like_pause_kind", kind);
+    this.setKv("like_pause_reason", reason);
   }
 
   /**
@@ -1008,19 +1064,6 @@ export class AccountDO extends DurableObject<Env> {
   private async likeComment(ev: EventRow, c: GraphCreds): Promise<"stop" | "next"> {
     const now = Date.now();
     const set = (status: string) => this.sql.exec(`UPDATE events SET like_status = ? WHERE comment_id = ?`, status, ev.comment_id);
-    if (!graph.canLike(c)) {
-      set("skipped: Instagram allows likes only for accounts connected through a Facebook Page");
-      return "next";
-    }
-    if (this.num("like_paused_until") > now) {
-      set(`skipped: ${this.kv("like_pause_reason") ?? "likes are paused for a while"}`);
-      return "next";
-    }
-    const limits = limitsFrom(this.env);
-    if (this.countSends("like", now - HOUR) >= limits.likesPerHour || this.countSends("like", now - DAY) >= limits.likesPerDay) {
-      set("skipped: like limit reached");
-      return "next";
-    }
     this.calls++;
     const r = await graph.likeComment(c, ev.comment_id);
     this.logSend("like", r);
@@ -1028,36 +1071,38 @@ export class AccountDO extends DurableObject<Env> {
       set("liked");
       return "next";
     }
-    const holdLikes = (ms: number, reason: string) => {
-      this.setKv("like_paused_until", now + ms);
-      this.setKv("like_pause_reason", reason);
-    };
+    // Refusals since the token was last connected, in the last 10 minutes.
+    const since = Math.max(now - 10 * MINUTE, this.num("token_set_at"));
+    const recent = (err: string) =>
+      this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM sends WHERE kind = 'like' AND err = ? AND created_at > ?`, err, since).one().n;
     switch (r.error.kind) {
       case "token":
         set("failed: the access token stopped working");
-        holdLikes(HOUR, "the access token stopped working");
+        this.holdLikes("token", HOUR, "the access token stopped working. Connect the account again");
         return "next";
       case "permission": {
-        // One refusal may be about this comment (a private account's can't be liked). Several
-        // in a few minutes mean the token can't like at all: stop trying for an hour.
+        // A refusal can be about this one comment: a private account's can't be liked. Only
+        // refusals with no like getting through in the last hour mean the token can't like.
         set(`failed: ${r.error.message}`);
-        const refused = this.sql.exec<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM sends WHERE kind = 'like' AND err = 'permission' AND created_at > ?`, now - 10 * MINUTE,
-        ).one().n;
-        if (refused >= 3) holdLikes(HOUR, "the access token can't like comments. Add instagram_manage_engagement to it and connect again");
+        const liked = this.sql.exec(`SELECT 1 FROM sends WHERE kind = 'like' AND ok = 1 AND created_at > ? LIMIT 1`, now - HOUR).toArray().length > 0;
+        if (!liked && recent("permission") >= 3) {
+          this.holdLikes("permission", HOUR, "the access token can't like comments. Add instagram_manage_engagement in your Meta app, then connect the account again");
+        }
         return "next";
       }
       case "throttle":
         set("failed: Meta asked to slow down");
-        holdLikes(HOUR, "Meta asked to slow down");
+        this.holdLikes("throttle", HOUR, "Meta asked to slow down");
         return "next";
       case "blocked":
         set("failed: Meta restricted it as possible spam");
-        holdLikes(DAY, "Meta restricted a like as possible spam");
+        this.holdLikes("blocked", DAY, "Meta restricted a like as possible spam");
         this.pause("blocked", DAY, "Meta restricted a comment like as possible spam. Paused 24 h to protect the account.");
         return "stop";
       default:
         set(`failed: ${r.error.message}`);
+        // No answer from Meta, twice in a row: don't make every DM wait on it.
+        if (r.error.kind === "unknown" && recent("unknown") >= 2) this.holdLikes("unknown", 15 * MINUTE, "Meta isn't answering likes right now");
         return "next";
     }
   }
@@ -1373,13 +1418,16 @@ export class AccountDO extends DurableObject<Env> {
         pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
         pause_reason: this.pausedUntil() > now ? this.kv("pause_reason") : null,
         token_expires_at: this.kv("mode") === "instagram" ? this.num("token_expires_at") || null : null,
+        likes_paused_until: this.num("like_paused_until") > now ? this.num("like_paused_until") : null,
+        likes_pause_reason: this.num("like_paused_until") > now ? this.kv("like_pause_reason") : null,
       },
       limits,
       usage: {
         dm_hour: this.dmUsed(now),
         public_hour: this.countSends("public", now - HOUR),
         public_day: this.countSends("public", now - DAY),
-        like_hour: this.countSends("like", now - HOUR),
+        like_hour: this.usedIn("like", HOUR, now),
+        like_day: this.usedIn("like", DAY, now),
         queued,
         queued_more: queued >= QUEUE_COUNT_CAP,
       },
@@ -1601,6 +1649,7 @@ export class AccountDO extends DurableObject<Env> {
     this.setKv("backoff_ms", null);
     this.setKv("public_paused_until", null);
     this.setKv("like_paused_until", null);
+    this.setKv("like_pause_kind", null);
     this.setKv("like_pause_reason", null);
     await this.release(now);
     return { ok: true };

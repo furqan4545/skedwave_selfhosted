@@ -155,7 +155,8 @@ export const canLike = (c: GraphCreds) => c.mode === "unified";
 
 /** Like a comment as the account. Needs instagram_manage_engagement. Liking it twice changes nothing. */
 export function likeComment(c: GraphCreds, commentId: string) {
-  return call<{ success?: boolean }>(c, c.token, "POST", `${c.igId}/likes`, { query: { comment_id: commentId }, timeoutMs: 25_000 });
+  // Best effort and never retried: a short wait, so a slow answer doesn't hold up the next DM.
+  return call<{ success?: boolean }>(c, c.token, "POST", `${c.igId}/likes`, { query: { comment_id: commentId }, timeoutMs: 8_000 });
 }
 
 /** Public reply under a comment. */

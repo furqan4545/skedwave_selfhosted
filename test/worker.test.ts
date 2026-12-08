@@ -1140,6 +1140,23 @@ describe("liking the comment", () => {
     expect(ov.activity.find((a: any) => a.id === "C3").like_status).toBeNull();
   });
 
+  it("keeps liking when only some comments are refused, like private accounts' ones", async () => {
+    const privateOnes = new Set(["C3", "C6", "C9"]);
+    const { g, cookie } = await setup("1703", { ...RULE, like_comment: true }, (c) =>
+      c.path === "/1703/likes" && privateOnes.has(c.query.get("comment_id") ?? "")
+        ? { status: 400, body: { error: { code: 10, message: "Application does not have permission for this action" } } }
+        : undefined,
+    );
+    for (let i = 1; i <= 10; i++) await postWebhook(commentHook("1703", { id: `C${i}`, text: "link", from: `U${i}` }));
+    for (let i = 0; i < 2; i++) await drain("1703");
+    expect(g.sends()).toHaveLength(10);
+    expect(g.likes()).toHaveLength(10);
+    const ov = (await api(cookie, "GET", "/accounts/1703/overview")).data;
+    expect(ov.activity.filter((a: any) => a.like_status === "liked")).toHaveLength(7);
+    expect(ov.status.likes_paused_until).toBeNull();
+    expect(ov.usage).toMatchObject({ like_hour: 10, like_day: 10 });
+  });
+
   it("stops trying for an hour when the token keeps being refused, and the DMs carry on", async () => {
     const { g, cookie } = await setup("1702", { ...RULE, like_comment: true }, (c) =>
       c.path === "/1702/likes" ? { status: 403, body: { error: { code: 200, message: "Requires instagram_manage_engagement permission" } } } : undefined,
@@ -1153,5 +1170,9 @@ describe("liking the comment", () => {
     const fourth = ov.activity.find((a: any) => a.id === "C4");
     expect(fourth.status).toBe("sent");
     expect(fourth.like_status).toMatch(/^skipped: .*instagram_manage_engagement/);
+    expect(ov.status.likes_paused_until).toEqual(expect.any(Number));
+    // Connecting again with a new token ends the hold.
+    expect((await api(cookie, "POST", "/accounts/connect", { token: TOKEN })).status).toBe(200);
+    expect((await api(cookie, "GET", "/accounts/1702/overview")).data.status.likes_paused_until).toBeNull();
   });
 });
