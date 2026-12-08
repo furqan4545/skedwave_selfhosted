@@ -56,6 +56,14 @@ describe("matchesKeywords", () => {
     expect(matchesKeywords(rule({ match_mode: "exact", keywords: ["🙌"] }), "🙌🏻")).toBe(true);
     expect(matchesKeywords(rule({ match_mode: "exact", keywords: ["🙌"] }), "🙌 link")).toBe(false);
   });
+  it("keeps emoji whole: no flag inside two others, no letters out of emoji", () => {
+    expect(matchesKeywords(rule({ match_mode: "contains", keywords: ["🇺🇸"] }), "🇦🇺🇸🇪")).toBe(false);
+    expect(matchesKeywords(rule({ match_mode: "contains", keywords: ["🇺🇸"] }), "go🇺🇸!")).toBe(true);
+    expect(matchesKeywords(rule({ keywords: ["ℹ️"] }), "can I get it")).toBe(false);
+    expect(matchesKeywords(rule({ keywords: ["‼️"] }), "yes‼")).toBe(true);
+    expect(matchesKeywords(rule({ keywords: ["#️⃣"] }), "#️⃣ please")).toBe(true);
+    expect(matchesKeywords(rule({ keywords: ["1"] }), "1️⃣")).toBe(true);
+  });
   it("lets a keyword without emoji ignore the comment's emoji, as before", () => {
     expect(matchesKeywords(rule({ match_mode: "exact", keywords: ["link"] }), "LINK 🔥🔥")).toBe(true);
     expect(matchesKeywords(rule({ match_mode: "contains", keywords: ["link"] }), "li🔥nk")).toBe(true);

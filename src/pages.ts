@@ -155,16 +155,17 @@ export function privacyPage(n: string, env: Env): string {
 <h1>Privacy policy</h1>
 <p>${owner(env)} uses this service to answer comments on its own Instagram posts with a direct message.</p>
 <h2>What we receive</h2>
-<p>When you comment on one of our posts or tap a button in a message we sent, Instagram tells this service your Instagram-scoped ID, your username, the text of your comment and which post it was on.</p>
+<p>When you comment on one of our posts or tap a button in a message we sent, Instagram tells this service your Instagram-scoped ID, your username, the text of your comment and which post it was on. If a message we send you has a follow-up, its link is your own: when you open it, we note that you opened it and when.</p>
 <h2>What we do with it</h2>
 <ul>
 <li>Check whether the comment asked for something, such as a link, and if so send you one direct message with it.</li>
 <li>Remember that we already answered, so you don't get the same message twice.</li>
 <li>Count how many messages were sent and links opened, without tracking you across other sites.</li>
+<li>If the message has a follow-up, send you one more message the first time you open its link, within a day of your tap.</li>
 </ul>
 <p>We don't sell this information, share it with anyone else or use it for advertising.</p>
 <h2>How long we keep it</h2>
-<p>Comment records are deleted automatically after 90 days, button taps after 30 days, and send logs after 2 days. So that you never get the same message twice, we keep a short list of which messages you've already been sent, holding only your Instagram-scoped ID, until you ask us to delete it.</p>
+<p>Comment records are deleted automatically after 90 days, button taps and opened follow-up links after 30 days, links you never opened after about a day, and send logs after 2 days. So that you never get the same message twice, we keep a short list of which messages you've already been sent, holding only your Instagram-scoped ID, until you ask us to delete it.</p>
 <h2>Your choices</h2>
 <p>You can ask us to delete your information at any time. See <a href="/data-deletion">data deletion</a>, or contact ${contact(env)}.</p>
 </main>`,

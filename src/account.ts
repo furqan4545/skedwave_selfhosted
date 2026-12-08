@@ -135,6 +135,10 @@ const MIGRATIONS: string[][] = [
     `CREATE INDEX followups_due ON followups(status, next_at)`,
     `CREATE INDEX followups_opened ON followups(opened_at) WHERE opened_at IS NOT NULL`,
   ],
+  [
+    // "Has this person had this follow-up already?" reads only their rows.
+    `CREATE INDEX followups_person ON followups(user_id, rule_id)`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -1544,11 +1548,20 @@ export class AccountDO extends DurableObject<Env> {
     const rule = code ? this.rule(ruleId) : undefined;
     if (rule && rule.active && rule.followup && rule.followup_text) {
       const now = Date.now();
-      const opened = this.sql.exec(
-        `UPDATE followups SET status = 'queued', next_at = ?, opened_at = ?, updated_at = ? WHERE code = ? AND rule_id = ? AND status = 'waiting' AND window_until > ?`,
-        now, now, now, code, ruleId, now,
-      ).rowsWritten > 0;
-      if (opened) await this.wake(now);
+      const row = this.sql.exec<{ user_id: string }>(
+        `SELECT user_id FROM followups WHERE code = ? AND rule_id = ? AND status = 'waiting' AND window_until > ?`, code, ruleId, now,
+      ).toArray()[0];
+      if (row) {
+        // Once per person: someone who taps again later gets a new link, but not the follow-up again.
+        const already = this.sql.exec(
+          `SELECT 1 FROM followups WHERE user_id = ? AND rule_id = ? AND status IN ('queued','sending','sent') LIMIT 1`, row.user_id, ruleId,
+        ).toArray().length > 0;
+        this.sql.exec(
+          `UPDATE followups SET status = ?, detail = ?, next_at = ?, opened_at = ?, updated_at = ? WHERE code = ?`,
+          already ? "skipped" : "queued", already ? "Already sent this person the follow-up." : null, now, now, now, code,
+        );
+        if (!already) await this.wake(now);
+      }
     }
     return url;
   }

@@ -18,7 +18,11 @@ describe("validateRule", () => {
     const bad = (o: object) => { const r = validateRule({ ...good, ...o }); return r.ok ? {} : r.errors; };
     expect(bad({ link_url: "javascript:alert(1)" })).toHaveProperty("link_url");
     expect(bad({ keywords: ["!!!"] })).toHaveProperty("keywords");
-    expect(bad({ keywords: ["🔥", "2026", "orange 🍊"] })).toEqual({});
+    expect(bad({ keywords: ["🔥", "2026", "orange 🍊", "‼️", "#️⃣"] })).toEqual({});
+    // A counted link leaves 100 characters for {link}; only a follow-up's longer link needs 120.
+    const long = "x".repeat(530) + " {link}";
+    expect(bad({ link_text: long })).toEqual({});
+    expect(bad({ link_text: long, flow: "opener", opener_text: "Hi", opener_button: "Go", followup: true, followup_text: "Enjoy" })).toHaveProperty("link_text");
     expect(bad({ match_mode: "any" })).toHaveProperty("match_mode");
     expect(bad({ match_mode: "any", media_id: "M1" })).toEqual({});
     expect(bad({ flow: "opener" })).toHaveProperty("opener_text");

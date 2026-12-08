@@ -1077,6 +1077,27 @@ describe("follow-up after the link is opened", () => {
     expect(await linkAfterTap("1602", g, ruleId, "U3")).toBe(`${ORIGIN}/l/1602/${ruleId}`);
   });
 
+  it("sends it once per person, even when they tap again later and open the new link", async () => {
+    const { g, cookie, ruleId } = await setup("1604", ASK);
+    const first = await linkAfterTap("1604", g, ruleId, "U1");
+    await SELF.fetch(first, { redirect: "manual" });
+    await drain("1604");
+    expect(g.sends()).toHaveLength(3);
+    // An hour later they tap again: a new link, but no second follow-up.
+    await runInDurableObject(stubFor("1604"), (_o, state: DurableObjectState) => {
+      state.storage.sql.exec(`UPDATE taps SET created_at = created_at - 3600000`);
+    });
+    await postWebhook(tapHook("1604", { mid: "P-again", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1604");
+    const second = g.sends().at(-1)!.body.message.attachment.payload.buttons[0].url as string;
+    expect(second).not.toBe(first);
+    await SELF.fetch(second, { redirect: "manual" });
+    await drain("1604");
+    expect(g.sends()).toHaveLength(4);
+    const opens = (await api(cookie, "GET", "/accounts/1604/overview")).data.activity.filter((a: any) => a.kind === "open");
+    expect(opens.map((a: any) => a.status).sort()).toEqual(["sent", "skipped"]);
+  });
+
   it("explains when a follow-up can't be sent, and keeps it in drafts", async () => {
     const { cookie, ruleId } = await setup("1603");
     const direct = await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}`, { ...ASK, flow: "direct" });

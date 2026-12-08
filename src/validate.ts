@@ -50,9 +50,11 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
   const link_button = text(o.link_button, 20) ?? "";
   if (!link_button) errors.link_button = "Name the button, up to 20 characters.";
   const track_clicks = o.track_clicks === undefined ? true : !!o.track_clicks;
-  // {link} becomes the link. A counted link is a short address on this app (a little longer
-  // with a follow-up, which needs to know who opened it); allow 120 characters for it.
-  if (link_text && !errors.link_url && link_text.replaceAll("{link}", () => (track_clicks ? "x".repeat(120) : link_url)).length > 640) {
+  const followup = !!o.followup;
+  // {link} becomes the link. A counted link is a short address on this app; allow 100
+  // characters for it, or 120 with a follow-up, whose link also says who opened it.
+  const counted = "x".repeat(flow === "opener" && followup ? 120 : 100);
+  if (link_text && !errors.link_url && link_text.replaceAll("{link}", () => (track_clicks ? counted : link_url)).length > 640) {
     errors.link_text = "With the link filled in, this message is longer than Instagram allows (640 characters). Shorten it.";
   }
 
@@ -65,13 +67,12 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
 
   // One more message the first time they open the link. Instagram allows it only inside the
   // conversation they opened by tapping, and the app only knows of the open through a counted link.
-  const followup = !!o.followup;
   const followup_text = text(o.followup_text, 1000) || null;
   if (followup) {
     if (flow !== "opener") errors.followup = "Works only with Ask first: Instagram lets you message someone again only after they tap a button.";
     else if (!track_clicks) errors.followup = "Turn on Count link opens: that's how Skedwave knows they opened the link.";
     if (!followup_text) errors.followup_text = "Write the message they get after opening the link.";
-    else if (utf8.encode(followup_text).length > 1000) errors.followup_text = "This is longer than Instagram allows. Shorten it a little (emoji count as several characters).";
+    else if (utf8.encode(followup_text).length > 1000) errors.followup_text = "Too long for Instagram. Shorten it until the count is 1000 or less. Emoji and some alphabets count as more than one.";
   }
 
   // Say so instead of quietly dropping replies past the limits.

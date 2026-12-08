@@ -1,32 +1,41 @@
 import type { Rule } from "./types";
 
 /**
- * One emoji, after skin tones and variation selectors are gone: a regional flag (🇵🇰), a
- * subdivision flag (🏴󠁧󠁢󠁳󠁣󠁴󠁿), or a pictograph with any others joined to it (👩‍💻, ❤‍🔥).
+ * One emoji, after skin tones and variation selectors are gone: a keycap (#⃣), a subdivision
+ * flag (🏴󠁧󠁢󠁳󠁣󠁴󠁿), a regional flag (🇵🇰), or a pictograph with any others joined to it (👩‍💻, ❤‍🔥).
  */
-const EMOJI = String.raw`\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:‍\p{Extended_Pictographic})*`;
-/** An emoji, kept as a word of its own; or a run of anything else that isn't a letter or digit. */
-const TOKENS = new RegExp(String.raw`(${EMOJI})|(?:(?!${EMOJI})[^\p{L}\p{N}])+`, "gu");
+const EMOJI = new RegExp(String.raw`[#*]\u20E3|\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\u200D\p{Extended_Pictographic})*`, "gu");
+
+/** Text between emoji: fold case, accents and full-width forms, and turn the rest into spaces. */
+const fold = (s: string) => s.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ");
 
 /**
  * Lowercase, fold accents and full-width forms, and turn everything that is not a letter,
  * digit or emoji into single spaces. Each emoji becomes a word of its own, the same in
  * every skin tone and style: "LINK!!", "#link" and "Línk" become "link", "link🔥" becomes
- * "link 🔥", and "🙌🏽" and "❤️" become "🙌" and "❤".
+ * "link 🔥", and "🙌🏽" and "❤️" become "🙌" and "❤". Emoji are found before anything is
+ * folded, so ℹ️ or Ⓜ️ never turn into letters. Keycap digits are digits: 1️⃣ is "1".
  */
 export function normalize(text: string): string {
-  return text
-    .normalize("NFKD")
-    .replace(/\p{M}+/gu, "") // accents, and the selector that turns ❤ into ❤️
-    .replace(/\p{Emoji_Modifier}/gu, "") // skin tones
-    .toLowerCase()
-    .replace(TOKENS, (_m, emoji: string | undefined) => (emoji ? ` ${emoji} ` : " "))
-    .replace(/ {2,}/g, " ")
-    .trim();
+  const s = text
+    .replace(/[\uFE0E\uFE0F]/g, "") // text or emoji style: ❤️ is ❤
+    .replace(/\p{Emoji_Modifier}/gu, "") // skin tones: 👍🏽 is 👍
+    .replace(/([0-9])\u20E3/g, "$1");
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(EMOJI)) {
+    out += `${fold(s.slice(last, m.index))} ${m[0]} `;
+    last = m.index + m[0].length;
+  }
+  out += fold(s.slice(last));
+  return out.replace(/ {2,}/g, " ").trim();
 }
 
 /** A word made of letters or digits, not an emoji. */
 const isWord = (w: string) => /[\p{L}\p{N}]/u.test(w);
+
+/** Words joined with no spaces, each emoji fenced off so it can only match a whole emoji. */
+const glue = (s: string) => s.split(" ").map((w) => (isWord(w) ? w : `\u0000${w}\u0000`)).join("");
 
 /** Does this comment trigger this rule's keywords? */
 export function matchesKeywords(rule: Pick<Rule, "match_mode" | "keywords">, comment: string): boolean {
@@ -45,7 +54,8 @@ export function matchesKeywords(rule: Pick<Rule, "match_mode" | "keywords">, com
         if (text === kw) return true;
         break;
       case "contains":
-        if (text.replace(/ /g, "").includes(kw.replace(/ /g, ""))) return true;
+        // Words run together, but each emoji stays whole: 🇺🇸 isn't found inside 🇦🇺🇸🇪.
+        if (glue(text).includes(glue(kw))) return true;
         break;
       case "word":
       default:
