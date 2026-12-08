@@ -10,6 +10,7 @@ describe("classify", () => {
     expect(kind(400, { code: 368 })).toBe("blocked");
     expect(kind(400, { code: 190 })).toBe("token");
     expect(kind(400, { code: 10, error_subcode: 2534001 })).toBe("thread");
+    expect(kind(400, { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" })).toBe("comment");
     expect(kind(400, { code: 551 })).toBe("recipient");
     expect(kind(400, { code: 10, error_subcode: 2018108 })).toBe("recipient");
     expect(kind(400, { code: 100, error_subcode: 1545041 })).toBe("recipient");

@@ -33,6 +33,17 @@ const HOOKLOG_KEEP = 100;
 const QUIET_KEEP = 30;                 // webhooks that needed no answer, kept in memory while the dashboard isn't open
 const TOUCH_EVERY = MINUTE;            // "last webhook at" style timestamps are written at most this often
 const QUEUE_COUNT_CAP = 100;           // the dashboard says "100+" rather than counting a long queue on every poll
+// Instagram refusing the DM for several comments in a row means the account can't DM right now
+// (a messaging limit on the account), not that those comments are gone. Pause, keep them, try again.
+const DM_BLOCK_FIRST = 30 * MINUTE;    // first pause
+const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up to this
+const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
+const GENTLE_GAP = 2 * MINUTE;         // at most one first DM per this, while going slowly
+const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
+// For a comment a block held back, refused again after DMs worked: about this comment, so it doesn't count towards a new block.
+const COMMENT_STILL_REFUSED = "Instagram still wouldn't take a DM for this comment after DMs worked again. It may have been deleted or hidden, or another tool already answered it.";
+const DM_BLOCK_REASON = "Instagram is refusing DMs for every new comment, so your account is probably limited. Check Instagram › Settings › Account status. Skedwave tries one DM at a time until it works again, then goes slowly for a day.";
+const DM_BLOCK_WAIT = "Waiting: Instagram is refusing DMs right now. Tries again on its own.";
 
 /** Schema migrations, applied in order. Never edit a shipped one; append. */
 const MIGRATIONS: string[][] = [
@@ -158,7 +169,7 @@ const MIGRATIONS: string[][] = [
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
-type PauseKind = "throttle" | "blocked" | "token" | "account_block" | "permission" | "manual";
+type PauseKind = "throttle" | "blocked" | "token" | "account_block" | "dm_block" | "permission" | "manual";
 
 interface RuleRow extends Record<string, SqlStorageValue> {
   id: number; name: string; active: number; media_id: string | null; media_permalink: string | null; media_thumb: string | null;
@@ -465,6 +476,15 @@ export class AccountDO extends DurableObject<Env> {
   /** When the hourly DM budget next has room: now, or when enough of the last hour's sends age out. */
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
+    // Right after a DM block lifts, a long queue would otherwise go out in one burst, which is
+    // how an account gets limited again. Space first DMs out for a day instead.
+    if (this.num("gentle_until") > now) {
+      const last = this.sql.exec<{ t: number | null }>(`SELECT MAX(created_at) AS t FROM sends WHERE kind = 'dm'`).one().t;
+      if (last !== null && last + GENTLE_GAP > now) {
+        this.slotFreeAt = last + GENTLE_GAP;
+        return this.slotFreeAt;
+      }
+    }
     const limit = limitsFrom(this.env).dmPerHour;
     const used = this.dmUsed(now);
     if (used < limit) return now;
@@ -788,6 +808,24 @@ export class AccountDO extends DurableObject<Env> {
     await this.release(now);
   }
 
+  /** Instagram is refusing DMs for every comment: the account can't DM right now. */
+  /** Set when Instagram refused DMs for several comments in a row; only a DM that goes through ends it. */
+  private inDmBlock(): boolean {
+    return this.num("dm_block_ms") > 0;
+  }
+
+  private dmBlock(ms: number) {
+    this.setKv("dm_block_ms", ms);
+    this.pause("dm_block", ms, DM_BLOCK_REASON);
+  }
+
+  /** A first DM went out: any DM block is over. Go slowly for a while so the queue doesn't go out in a burst. */
+  private dmWorked(now: number) {
+    if (!this.inDmBlock()) return;
+    this.setKv("dm_block_ms", null);
+    this.setKv("gentle_until", now + GENTLE_FOR);
+  }
+
   /** Meta told us to slow down: back off 15 min, doubling up to 4 h, reset by the next success. */
   private throttleBackoff(): number {
     const next = Math.min(Math.max(this.num("backoff_ms") * 2, 15 * MINUTE), 4 * HOUR);
@@ -963,6 +1001,48 @@ export class AccountDO extends DurableObject<Env> {
       case "window":
         fail(table === "events" ? "Too late: Meta only allows a reply within 7 days of the comment." : "Too late: Instagram allows messages only within 24 hours of their tap.");
         return "next";
+      case "comment": {
+        if (table !== "events") {
+          fail(`Meta refused (code ${code}): ${e.message}`);
+          return "next";
+        }
+        // Already blocked, and this was the one try after the pause: wait longer, keep the comment.
+        if (this.inDmBlock()) {
+          this.dmBlock(Math.min(this.num("dm_block_ms") * 2, DM_BLOCK_MAX));
+          requeue(this.pausedUntil(), DM_BLOCK_WAIT);
+          return "stop";
+        }
+        // A block held this comment back, and DMs have worked since: it's this comment, not the account.
+        const held = this.sql.exec<{ detail: string | null }>(`SELECT detail FROM events WHERE comment_id = ?`, id).one().detail === DM_BLOCK_WAIT;
+        if (held) {
+          fail(COMMENT_STILL_REFUSED);
+          return "next";
+        }
+        // Two other comments refused like this since the last DM that went through, within ten
+        // minutes: it isn't these comments, it's the account. Pause, and keep all three for later.
+        // Counted by comment, so retrying one comment, or a Page route refused before the account
+        // route, can't add up to a block.
+        // Read only on a refusal like this, so a sent DM costs no extra write. Uses sends_kind_time.
+        const lastOk = this.sql.exec<{ t: number | null }>(`SELECT MAX(created_at) AS t FROM sends WHERE kind = 'dm' AND ok = 1`).one().t ?? 0;
+        const earlier = this.sql.exec<{ comment_id: string; rule_id: number }>(
+          `SELECT comment_id, rule_id FROM events WHERE status = 'failed' AND detail = ? AND updated_at >= ? AND comment_id != ?`,
+          COMMENT_REFUSED, Math.max(now - 10 * MINUTE, lastOk), id,
+        ).toArray();
+        if (earlier.length >= 2) {
+          this.dmBlock(DM_BLOCK_FIRST);
+          requeue(this.pausedUntil(), DM_BLOCK_WAIT);
+          for (const x of earlier) {
+            const n = this.sql.exec(
+              `UPDATE events SET status = 'queued', attempts = 0, next_at = ?, detail = ?, updated_at = ? WHERE comment_id = ? AND status = 'failed'`,
+              this.pausedUntil(), DM_BLOCK_WAIT, now, x.comment_id,
+            ).rowsWritten;
+            if (n) this.bump(x.rule_id, "failed", -1);
+          }
+          return "stop";
+        }
+        fail(COMMENT_REFUSED);
+        return "next";
+      }
       case "permission": {
         fail(`Meta refused for missing permission (code ${code}): ${e.message}`);
         // Only real permission refusals count: not late replies or unreachable people, which share code 10.
@@ -1058,7 +1138,7 @@ export class AccountDO extends DurableObject<Env> {
     const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
     if (!r.ok) {
-      if (unclearBefore && r.error.kind === "permanent") {
+      if (unclearBefore && (r.error.kind === "permanent" || (r.error.kind === "comment" && !this.inDmBlock()))) {
         // The earlier try got no answer and now Meta refuses a reply to this comment: the
         // earlier one most likely went through.
         this.markSent(ev, rule, null, false, "Probably sent: the first try got no answer, and Meta now refuses a second reply to this comment.");
@@ -1073,6 +1153,7 @@ export class AccountDO extends DurableObject<Env> {
       plan && "skip" in plan ? plan.skip : null, like && like !== "go" ? like.skip : null,
     );
     this.setKv("backoff_ms", null);
+    this.dmWorked(Date.now());
     const outcome = plan && "text" in plan ? await this.publicReply(ev, plan.text, c) : "next";
     return outcome === "next" && like === "go" ? this.likeComment(ev, c) : outcome;
   }

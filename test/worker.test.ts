@@ -237,6 +237,164 @@ describe("comment to DM", () => {
     expect(ov.status.paused_until).toBeGreaterThan(Date.now() + 23 * 3600_000);
   });
 
+  it("a single comment Instagram won't take a DM for fails on its own, without a pause", async () => {
+    let n = 0;
+    const { g, cookie } = await setup("1130", RULE, (c) =>
+      c.method === "POST" && c.path.endsWith("/messages") && n++ === 0
+        ? { status: 400, body: { error: { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" } } }
+        : undefined,
+    );
+    await postWebhook(commentHook("1130", { id: "C1", text: "link", from: "U1" }));
+    await postWebhook(commentHook("1130", { id: "C2", text: "link", from: "U2" }));
+    await drain("1130");
+    expect(g.sends()).toHaveLength(2);
+    const ov = (await api(cookie, "GET", "/accounts/1130/overview")).data;
+    expect(ov.status.pause_kind).toBeNull();
+    const byId = Object.fromEntries(ov.activity.map((a: any) => [a.id, a]));
+    expect(byId.C1).toMatchObject({ status: "failed", detail: expect.stringMatching(/^Instagram wouldn't take a DM for this comment/) });
+    expect(byId.C2.status).toBe("sent");
+  });
+
+  it("pauses when Instagram refuses DMs for three comments in a row, keeps them, and tries one at a time", async () => {
+    let refusing = true;
+    const { g, cookie } = await setup("1131", RULE, (c) =>
+      refusing && c.method === "POST" && c.path.endsWith("/messages")
+        ? { status: 400, body: { error: { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" } } }
+        : undefined,
+    );
+    const stub = stubFor("1131");
+    const endPause = () =>
+      runInDurableObject(stub, (o: any, state: DurableObjectState) => {
+        state.storage.sql.exec(`DELETE FROM kv WHERE key IN ('paused_until', 'pause_kind', 'pause_reason')`);
+        state.storage.sql.exec(`UPDATE events SET next_at = 0 WHERE status = 'queued'`);
+        o.slotFreeAt = 0;
+      });
+    const kv = (key: string) =>
+      runInDurableObject(stub, (_o: unknown, state: DurableObjectState) =>
+        state.storage.sql.exec<{ value: string }>(`SELECT value FROM kv WHERE key = ?`, key).toArray()[0]?.value ?? null,
+      );
+    for (const id of ["C1", "C2", "C3", "C4"]) await postWebhook(commentHook("1131", { id, text: "link", from: `U-${id}` }));
+    await drain("1131");
+
+    // Three refusals in a row: paused 30 min, and nothing is given up on.
+    expect(g.sends()).toHaveLength(3);
+    let ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
+    expect(ov.status.pause_kind).toBe("dm_block");
+    expect(ov.status.pause_reason).toMatch(/Account status/);
+    expect(ov.status.paused_until).toBeGreaterThan(Date.now() + 29 * 60_000);
+    expect(ov.status.paused_until).toBeLessThan(Date.now() + 31 * 60_000);
+    expect(ov.activity.every((a: any) => a.status === "queued")).toBe(true);
+    expect(ov.rules[0].stats.failed).toBe(0);
+
+    // Still refused after the pause: one try only, then a longer pause.
+    await endPause();
+    await drain("1131");
+    expect(g.sends()).toHaveLength(4);
+    ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
+    expect(ov.status.pause_kind).toBe("dm_block");
+    expect(ov.status.paused_until).toBeGreaterThan(Date.now() + 59 * 60_000);
+    expect(ov.activity.every((a: any) => a.status === "queued")).toBe(true);
+
+    // The limit is lifted: the next try goes out, the block is over, and the rest go slowly.
+    refusing = false;
+    await endPause();
+    await drain("1131");
+    expect(g.sends()).toHaveLength(5);
+    ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
+    expect(ov.status.pause_kind).toBeNull();
+    expect(ov.activity.filter((a: any) => a.status === "sent")).toHaveLength(1);
+    expect(ov.activity.filter((a: any) => a.status === "queued")).toHaveLength(3);
+    expect(await kv("dm_block_ms")).toBeNull();
+    expect(Number(await kv("gentle_until"))).toBeGreaterThan(Date.now() + 23 * 3600_000);
+
+    // Two minutes later the next one goes.
+    await runInDurableObject(stub, (o: any, state: DurableObjectState) => {
+      state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 3 * 60000`);
+      o.slotFreeAt = 0;
+    });
+    await drain("1131");
+    expect(g.sends()).toHaveLength(6);
+    ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
+    expect(ov.activity.filter((a: any) => a.status === "sent")).toHaveLength(2);
+  });
+
+  it("spots the block when the Page route is refused before the account route", async () => {
+    const { g, cookie } = await setup("1132", RULE, (c) => {
+      if (c.method === "POST" && c.path === "/PAGE1132/messages") return { status: 403, body: { error: { code: 200, message: "Requires pages_messaging permission" } } };
+      if (c.method === "POST" && c.path === "/1132/messages") return { status: 400, body: { error: { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" } } };
+      return undefined;
+    });
+    for (const id of ["C1", "C2", "C3", "C4"]) await postWebhook(commentHook("1132", { id, text: "link", from: `U-${id}` }));
+    await drain("1132");
+    expect(g.sends()).toHaveLength(6);
+    const ov = (await api(cookie, "GET", "/accounts/1132/overview")).data;
+    expect(ov.status.pause_kind).toBe("dm_block");
+    expect(ov.activity.every((a: any) => a.status === "queued")).toBe(true);
+  });
+
+  it("retrying one refused comment doesn't pause the account", async () => {
+    const { g, cookie } = await setup("1133", RULE, (c) =>
+      c.method === "POST" && c.path.endsWith("/messages")
+        ? { status: 400, body: { error: { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" } } }
+        : undefined,
+    );
+    await postWebhook(commentHook("1133", { id: "C1", text: "link", from: "U1" }));
+    await drain("1133");
+    for (let i = 0; i < 2; i++) {
+      expect((await api(cookie, "POST", "/accounts/1133/events/C1/retry")).data.ok).toBe(true);
+      await drain("1133");
+    }
+    expect(g.sends()).toHaveLength(3);
+    const ov = (await api(cookie, "GET", "/accounts/1133/overview")).data;
+    expect(ov.status.pause_kind).toBeNull();
+    expect(ov.activity[0]).toMatchObject({ status: "failed", detail: expect.stringMatching(/^Instagram wouldn't take a DM/) });
+  });
+
+  it("once DMs work again, a comment the block held back that is still refused just fails", async () => {
+    const bad = new Set(["B1", "B2", "B3"]);
+    const { g, cookie } = await setup("1134", RULE, (c) =>
+      c.method === "POST" && c.path.endsWith("/messages") && bad.has((c.body as any)?.recipient?.comment_id)
+        ? { status: 400, body: { error: { code: 100, error_subcode: 2534025, message: "(#100) The comment is invalid for a private reply" } } }
+        : undefined,
+    );
+    const stub = stubFor("1134");
+    // Move everything time-based back, as if `ms` had passed.
+    const later = (ms: number) =>
+      runInDurableObject(stub, (o: any, state: DurableObjectState) => {
+        state.storage.sql.exec(`UPDATE events SET next_at = next_at - ?`, ms);
+        state.storage.sql.exec(`UPDATE sends SET created_at = created_at - ?`, ms);
+        state.storage.sql.exec(`UPDATE kv SET value = CAST(value AS INTEGER) - ? WHERE key IN ('paused_until', 'gentle_until')`, ms);
+        o.slotFreeAt = 0;
+      });
+    for (const id of ["B1", "B2", "B3"]) await postWebhook(commentHook("1134", { id, text: "link", from: `U-${id}` }));
+    await drain("1134");
+    let ov = (await api(cookie, "GET", "/accounts/1134/overview")).data;
+    expect(ov.status.pause_kind).toBe("dm_block");
+    await postWebhook(commentHook("1134", { id: "G", text: "link", from: "U-G" }));
+
+    // Each pause ends with one try, until the good comment comes up and goes through.
+    for (let i = 0; i < 6; i++) {
+      await later(2 * 3600_000 + 60_000);
+      await drain("1134");
+      ov = (await api(cookie, "GET", "/accounts/1134/overview")).data;
+      if (ov.activity.find((a: any) => a.id === "G").status === "sent") break;
+    }
+    expect(ov.activity.find((a: any) => a.id === "G").status).toBe("sent");
+    expect(ov.status.pause_kind).toBeNull();
+
+    // The held-back comments come up one by one and just fail: no new block.
+    for (let i = 0; i < 4; i++) {
+      await later(3 * 60_000);
+      await drain("1134");
+    }
+    ov = (await api(cookie, "GET", "/accounts/1134/overview")).data;
+    expect(ov.status.pause_kind).toBeNull();
+    const bs = ov.activity.filter((a: any) => bad.has(a.id));
+    expect(bs.map((a: any) => a.status)).toEqual(["failed", "failed", "failed"]);
+    expect(bs.every((a: any) => /still wouldn't take/.test(a.detail))).toBe(true);
+    expect(g.sends().length).toBeLessThan(12);
+  });
+
   it("respects the hourly DM budget", async () => {
     const { g, cookie } = await setup("1008");
     // Use the budget up front (DM_PER_HOUR is 20 in tests), as if 20 DMs went out in the last hour.

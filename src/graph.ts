@@ -32,6 +32,7 @@ export type ErrorKind =
   | "thread"     // 2534001: can't open a conversation with this person
   | "recipient"  // 551, x/1545041, 10/2018108: this one person can't be reached right now
   | "window"     // 2534022 / 10 + 2018278: outside the reply window
+  | "comment"    // 100/2534025: no private reply to this comment (gone, hidden, already answered), or the account can't DM at all
   | "permanent"  // anything else Meta explicitly rejected
   | "unknown";   // network error, timeout, 5xx, code 1/2: Meta may or may not have done it
 
@@ -66,6 +67,7 @@ export function classify(status: number, err: { code?: number; error_subcode?: n
   if (code === 551 || (subcode !== null && ONE_RECIPIENT.has(subcode))) return e("recipient");
   if (subcode === 2534001) return e("thread");
   if (subcode === 2534022 || subcode === 2018278) return e("window");
+  if (subcode === 2534025) return e("comment");
   if (code === 10 || code === 200 || code === 230) return e("permission");
   if (code === 100 && /template|button|attachment|payload/i.test(message) && !/comment|recipient|window|expired/i.test(message)) return e("template");
   if (code === 1 || code === 2 || status >= 500 || code === null) return e("unknown");

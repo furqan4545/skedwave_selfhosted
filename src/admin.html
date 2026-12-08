@@ -1097,7 +1097,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     if (s.paused_until) {
       const token = s.pause_kind === "token";
       items.push({
-        id: "paused", tone: s.pause_kind === "blocked" || token ? "bad" : "warn", icon: "pause",
+        id: "paused", tone: s.pause_kind === "blocked" || s.pause_kind === "dm_block" || token ? "bad" : "warn", icon: "pause",
         title: "Sending is paused", text: s.pause_reason || "",
         meta: token ? null : `Picks up again ${ago(s.paused_until)}. Comments that arrive meanwhile wait in line.`,
         action: token ? ["Connect again", () => showConnect(true)] : ["Resume now", (btn) => resume(btn, accId)],
@@ -1148,8 +1148,8 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
 
   async function resume(btn, accId) {
     const s = state.ov.status;
-    if (s.pause_kind === "blocked") {
-      const ok = await confirmAction({ title: "Resume sending now?", text: "Meta restricted this account's messaging. Sending again too soon can make the restriction longer. Waiting out the pause is safer.", action: "Resume" });
+    if (s.pause_kind === "blocked" || s.pause_kind === "dm_block") {
+      const ok = await confirmAction({ title: "Resume sending now?", text: s.pause_kind === "dm_block" ? "Instagram is refusing this account's DMs. Skedwave already tries again on its own. Trying now only helps if Instagram has lifted the limit." : "Meta restricted this account's messaging. Sending again too soon can make the restriction longer. Waiting out the pause is safer.", action: "Resume" });
       if (!ok || accId !== state.current) return;
     }
     await busy(btn, async () => {
@@ -1324,7 +1324,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     else if (a.dm_route === "page") rows.push(checkRow("ok", "How DMs are sent", "Through your linked Facebook Page. If Meta refuses that route, DMs switch to the Instagram account on their own."));
     else rows.push(checkRow("ok", "How DMs are sent", "Through the Instagram account."));
 
-    if (s.other_apps && s.other_apps.length) rows.push(checkRow("warn", "Other tools", `Also connected: ${s.other_apps.join(", ")}. If one of them answers comments too, people get two DMs. Turn it off there.`));
+    if (s.other_apps && s.other_apps.length) rows.push(checkRow("warn", "Other tools", `Also connected: ${s.other_apps.join(", ")}. If it answers comments too, it takes the one DM Instagram allows per comment, and Skedwave's is refused. Remove it in Instagram › Settings › Website permissions › Apps and websites.`));
     if (a.mode === "instagram") {
       rows.push(checkRow("ok", "Token renewal", s.token_expires_at
         ? ["Renews on its own. The current token expires ", when(s.token_expires_at), "."]
