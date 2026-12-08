@@ -120,7 +120,7 @@ input.switch:checked::before { transform: translateX(1.25rem); }
 .switch-row label { margin: 0; cursor: pointer; }
 input.switch:disabled { opacity: 0.4; cursor: default; }
 .switch-row:has(input.switch:disabled) label { cursor: default; }
-.followup { border-top: 1px solid var(--separator); padding-top: 1rem; }
+.followup, .picture-opt { border-top: 1px solid var(--separator); padding-top: 1rem; }
 .followup-fields { margin-top: 0.75rem; }
 .switch-row .help { margin-top: 0.125rem; font-weight: 400; }
 
@@ -312,6 +312,12 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .ig-card > p { padding: 0.5625rem 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ig-card .ig-url { color: var(--ig-link); text-decoration: underline; text-underline-offset: 0.12em; }
 .ig-card-btn { padding: 0.5625rem 0.875rem; border-top: 1px solid var(--ig-line); text-align: center; font-weight: 600; color: var(--ig-link); overflow-wrap: anywhere; }
+/* The link as a card with the page's picture: Instagram's generic template, picture at 1.91:1. */
+.ig-pic { width: 82%; }
+.ig-pic img { display: block; width: 100%; aspect-ratio: 1.91 / 1; object-fit: cover; background: var(--ig-line); }
+.ig-pic-text { display: grid; gap: 0.125rem; padding: 0.5625rem 0.875rem; }
+.ig-pic-title { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ig-pic-sub { color: var(--ig-hint); font-size: 0.8125rem; overflow-wrap: anywhere; }
 .ig-me { max-width: 78%; border-radius: 1.375rem; padding: 0.5625rem 0.875rem; background: var(--ig-me); color: #fff; overflow-wrap: anywhere; }
 .pv-empty { color: var(--ig-hint); font-style: italic; }
 .ig-note { align-self: center; color: var(--ig-sub); font-size: 0.75rem; font-weight: 600; margin: 0.75rem 0 0.375rem; }
@@ -597,6 +603,10 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
               <label for="f-link_url">Link</label>
               <input id="f-link_url" type="url" inputmode="url" maxlength="1000" placeholder="https://" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err-link_url">
               <p class="error-text" id="err-link_url" hidden></p>
+            </div>
+            <div class="picture-opt switch-row">
+              <div><label for="f-link_picture">Show the page's picture</label><p class="help" id="help-picture"></p></div>
+              <input id="f-link_picture" type="checkbox" role="switch" class="switch" aria-describedby="help-picture">
             </div>
             <div class="followup">
               <div class="switch-row">
@@ -1388,14 +1398,16 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
 
   /* ------------------------------------------------------------- editor */
   /** `session` changes each time the editor opens, so a save that finishes later can tell it's no longer wanted. `saving` stops a second save while one is on its way. */
-  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false, followupWanted: false, likeWanted: false };
+  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false, followupWanted: false, likeWanted: false, pic: { url: "", status: "idle", image: null, title: null }, picTimer: 0, picBusy: null };
+  /** Meta allows 80 characters for the text on a picture card. */
+  const CARD_MAX = 80;
   const F = (id) => $("#f-" + id);
   const radio = (name) => { const r = $(`#editor input[name="${name}"]:checked`); return r ? r.value : null; };
   const setRadio = (name, value) => { const r = $(`#editor input[name="${name}"][value="${value}"]`); if (r) r.checked = true; };
   const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public", followup: "f-followup", followup_text: "f-followup_text" };
 
   const nameOf = (r) => r.name || "Untitled draft";
-  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true, followup: false, followup_text: "", like_comment: false };
+  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true, followup: false, followup_text: "", like_comment: false, link_picture: true };
 
   /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
   const keyOf = (el) => (!el ? null : el.dataset && el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : el.id ? "#" + CSS.escape(el.id) : null);
@@ -1434,6 +1446,13 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     F("public").value = r.public_replies.join("\n");
     F("once_per_user").checked = r.once_per_user;
     F("track_clicks").checked = r.track_clicks;
+    F("link_picture").checked = r.link_picture !== false;
+    // What the server last found on this page, so the card shows at once; otherwise look it up.
+    clearTimeout(ed.picTimer); ed.picBusy = null;
+    ed.pic = rule && !reuse && r.link_url && rule.link_meta_url === r.link_url && typeof rule.link_image === "string"
+      ? { url: r.link_url, status: rule.link_image ? "found" : "none", image: rule.link_image || null, title: rule.link_title || null }
+      : { url: "", status: "idle", image: null, title: null };
+    if (ed.pic.status === "idle") lookPicture(0);
     // What the follow-up switch is set to. It shows off while Ask first or counting opens is off, and comes back with them.
     ed.followupWanted = !!r.followup;
     ed.likeWanted = !!r.like_comment;
@@ -1490,6 +1509,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       followup: F("followup").checked,
       followup_text: F("followup_text").value,
       like_comment: F("like_comment").checked,
+      link_picture: F("link_picture").checked,
     };
   }
 
@@ -1580,6 +1600,68 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
   // Counting opens changes the link the message shows, and whether a follow-up can be sent.
   F("track_clicks").addEventListener("change", () => { clearError("followup"); sync(); });
   F("like_comment").addEventListener("change", () => { ed.likeWanted = F("like_comment").checked; showScreen("comments"); preview(); });
+  F("link_picture").addEventListener("change", () => { showScreen("dm"); if (ed.pic.status === "idle" || ed.pic.status === "failed") lookPicture(0); preview(); });
+  F("link_url").addEventListener("input", () => lookPicture(700));
+
+  /** Find the picture and title the linked page shows when shared, for the card in the preview. */
+  function lookPicture(delay) {
+    clearTimeout(ed.picTimer);
+    const url = F("link_url").value.trim();
+    // Already known, or already on its way.
+    if (url === ed.pic.url && (ed.pic.status === "found" || ed.pic.status === "none" || (ed.pic.status === "loading" && ed.picBusy === url))) return;
+    if (!/^https?:\/\/[^\s/]+\.[^\s]+/i.test(url)) { ed.pic = { url, status: "idle", image: null, title: null }; preview(); return; }
+    const session = ed.session;
+    ed.picTimer = setTimeout(async () => {
+      if (ed.session !== session) return;
+      ed.pic = { url, status: "loading", image: null, title: null };
+      ed.picBusy = url;
+      preview();
+      // Not through api(): a lapsed session shouldn't leave the editor mid-edit. Saving will say so.
+      let p = null;
+      try {
+        const res = await fetch(`/api/link-preview?url=${encodeURIComponent(url)}`, { credentials: "same-origin" });
+        p = res.ok ? await res.json() : null;
+      } catch { p = null; }
+      if (ed.picBusy === url) ed.picBusy = null;
+      if (ed.session !== session) return;
+      // The link changed meanwhile: its own lookup is on the way. Forget this one, so going back to it looks again.
+      if (F("link_url").value.trim() !== url) {
+        if (ed.pic.url === url) ed.pic = { url: "", status: "idle", image: null, title: null };
+        return;
+      }
+      const image = p && safeHttps(p.image);
+      ed.pic = { url, status: !p || !p.found ? "failed" : image ? "found" : "none", image, title: (p && p.title) || null };
+      preview();
+    }, delay);
+  }
+
+  /**
+   * Whether the message can go on a picture card, as the server decides it: Instagram allows
+   * 80 characters on a card, and a message with {link} keeps the button message, because
+   * cards don't show on instagram.com, where {link} is for.
+   */
+  const cardFits = (v) => !v.link_text.includes("{link}") && v.link_text.trim().length <= CARD_MAX;
+
+  function pictureHelp(v) {
+    const el = $("#help-picture");
+    const n = v.link_text.replaceAll("{link}", "").trim().length;
+    const text = !v.link_picture
+      ? "The link goes out as a message with a button."
+      : ed.pic.status === "loading"
+        ? "Looking for the page's picture…"
+        : ed.pic.status === "none"
+          ? "This page has no picture to show, so the link goes out with just the button."
+          : ed.pic.status === "failed"
+            ? "Couldn't open the page to find its picture. Skedwave tries again when it sends the link."
+            : ed.pic.status !== "found"
+              ? "Shows the picture and title of the page you link to, like a link preview."
+              : v.link_text.includes("{link}")
+                ? `A message with {link} goes out without the picture, so the link stays readable on instagram.com, where pictures don't show. To show the picture, take {link} out${n > CARD_MAX ? ` and shorten the message to ${CARD_MAX} characters` : ""}.`
+                : n > CARD_MAX
+                  ? `The picture shows only when the message is ${CARD_MAX} characters or less. Shorten it to show the picture.`
+                  : "Shows the page's picture and title above the button. Not on instagram.com, where pictures don't show.";
+    if (el.textContent !== text) el.textContent = text;
+  }
   F("followup").addEventListener("change", () => { ed.followupWanted = F("followup").checked; clearError("followup"); clearError("followup_text"); sync(); });
 
   /** Public replies: say as you type when there are too many or one is too long, instead of dropping them on save. */
@@ -1722,6 +1804,20 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       : h("p", {}, link ? text.split("{link}").flatMap((part, i) => (i ? [h("span", { class: "ig-url" }, link), part] : [part])) : text);
     return h("div", { class: "ig-card" }, body, h("div", { class: "ig-card-btn" }, button.trim() || buttonPlaceholder));
   }
+  /** The link as Instagram's card: the page's picture, the message, the page's title and the button. */
+  function igPicCard(v, pic) {
+    const img = h("img", { src: pic.image, alt: "", referrerpolicy: "no-referrer" });
+    img.addEventListener("error", () => img.remove());
+    let host = "";
+    try { host = new URL(v.link_url.trim()).hostname.replace(/^www\./, ""); } catch { /* not a link yet */ }
+    const text = v.link_text.trim();
+    return h("div", { class: "ig-card ig-pic" },
+      img,
+      h("div", { class: "ig-pic-text" },
+        text ? h("p", { class: "ig-pic-title" }, text) : h("p", { class: "ig-pic-title pv-empty" }, "Your message"),
+        h("p", { class: "ig-pic-sub" }, truncate(pic.title || host, CARD_MAX))),
+      h("div", { class: "ig-card-btn" }, v.link_button.trim() || "Open link"));
+  }
   function preview() {
     const v = collect();
     const a = currentAccount();
@@ -1747,7 +1843,9 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     }
     // {link} shows as it will in the DM: a counted link is this app's short address.
     const shown = v.track_clicks ? `${location.host}/l/…` : v.link_url.trim() || "https://…";
-    thread.push(bubble("link", them(igCard(v.link_text, "Your message", v.link_button, "Open link", shown))));
+    const pic = v.link_picture && ed.pic.status === "found" && ed.pic.url === v.link_url.trim() && cardFits(v) ? ed.pic : null;
+    thread.push(bubble("link", them(pic ? igPicCard(v, pic) : igCard(v.link_text, "Your message", v.link_button, "Open link", shown))));
+    pictureHelp(v);
     if (v.followup) {
       thread.push(h("p", { class: "ig-note", "aria-hidden": "true" }, "After they open the link"));
       thread.push(bubble("followup", them(h("div", { class: "ig-card" }, v.followup_text.trim() ? h("p", {}, v.followup_text) : h("p", { class: "pv-empty" }, "Your follow-up message")))));
@@ -1761,7 +1859,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
 
   /** Tag a preview message with the part of the form that writes it. */
   const bubble = (part, el) => { el.dataset.part = part; return el; };
-  const PART_FOR = { opener_text: "opener", opener_button: "opener", link_text: "link", link_button: "link", link_url: "link", followup: "followup", followup_text: "followup" };
+  const PART_FOR = { opener_text: "opener", opener_button: "opener", link_text: "link", link_button: "link", link_url: "link", link_picture: "link", followup: "followup", followup_text: "followup" };
   /**
    * Like the app: the newest message is in view, unless you're editing an earlier one, which
    * then stays in view. Only works once the DM screen is laid out, so it's also called after
@@ -1786,7 +1884,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     if (name === "dm") pinThread();
   }
   $$('#editor input[name="pv_screen"]').forEach((r) => r.addEventListener("change", () => showScreen(r.value)));
-  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-like_comment": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm", "f-followup": "dm", "f-followup_text": "dm" };
+  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-like_comment": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm", "f-link_picture": "dm", "f-followup": "dm", "f-followup_text": "dm" };
   $("#editor").addEventListener("focusin", (e) => {
     const name = SCREEN_FOR[e.target.id] || (e.target.name === "match_mode" ? "comments" : e.target.name === "flow" ? "dm" : null);
     if (name && radio("pv_screen") !== name) showScreen(name);

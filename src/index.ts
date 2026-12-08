@@ -3,6 +3,7 @@ import { DirectoryDO } from "./directory";
 import { createDeviceToken, createSession, readDeviceToken, readSession, safeEqualText, verifyMetaSignature } from "./crypto";
 import { discover } from "./graph";
 import { parseWebhook } from "./parse";
+import { pagePreview } from "./preview";
 import { BASE_CSS, deletionPage, loginPage, messagePage, privacyPage } from "./pages";
 import { isHttpUrl } from "./validate";
 import ADMIN_HTML from "./admin.html";
@@ -327,6 +328,14 @@ async function api(req: Request, env: Env, url: URL, owner: string): Promise<Res
     }
     forgetRoutes();
     return json({ accounts: connected, skipped: Math.max(0, found.accounts.length - MAX_ACCOUNTS_PER_CONNECT) });
+  }
+
+  // GET /api/link-preview?url=  The picture and title a page shows when shared, for the editor's preview.
+  if (parts.length === 1 && parts[0] === "link-preview" && method === "GET") {
+    const link = url.searchParams.get("url") ?? "";
+    if (!isHttpUrl(link) || link.length > 1000) return json({ image: null, title: null, found: false });
+    const p = await pagePreview(link, 5_000);
+    return json({ image: p?.image ?? null, title: p?.title ?? null, found: !!p });
   }
 
   // Everything else is /api/accounts/:id/...

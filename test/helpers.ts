@@ -25,10 +25,15 @@ type Reply = { status?: number; body: unknown };
  * A fake Meta Graph API. Answers like Meta does for one Instagram account linked to a
  * Facebook Page. `override` can answer any call differently (return undefined to fall through).
  */
-export function fakeGraph(opts: { igId: string; pageId?: string | null; username?: string }, override?: (c: GraphCall) => Reply | undefined) {
+export function fakeGraph(
+  opts: { igId: string; pageId?: string | null; username?: string; pages?: Record<string, string | { status?: number; body: string; type?: string; location?: string }> },
+  override?: (c: GraphCall) => Reply | undefined,
+) {
   const { igId, username = "brand" } = opts;
   const pageId = opts.pageId === undefined ? `PAGE${igId}` : opts.pageId;
   const calls: GraphCall[] = [];
+  /** Web pages fetched (for their picture), by address. */
+  const pageFetches: string[] = [];
   let n = 0;
   const defaults = (c: GraphCall): Reply => {
     if (c.path === "/me/assigned_pages" || c.path === "/me/accounts") {
@@ -48,6 +53,14 @@ export function fakeGraph(opts: { igId: string; pageId?: string | null; username
   };
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    const page = opts.pages?.[url.toString()];
+    if (page !== undefined) {
+      pageFetches.push(url.toString());
+      const p = typeof page === "string" ? { body: page } : page;
+      const headers: Record<string, string> = { "content-type": p.type ?? "text/html; charset=utf-8" };
+      if (p.location) headers.location = p.location;
+      return new Response(p.body, { status: p.status ?? 200, headers });
+    }
     if (!/^graph\.(facebook|instagram)\.com$/.test(url.hostname)) throw new Error(`unexpected fetch to ${url.hostname}`);
     const headers = new Headers(init?.headers);
     const c: GraphCall = {
@@ -64,6 +77,7 @@ export function fakeGraph(opts: { igId: string; pageId?: string | null; username
   });
   return {
     calls,
+    pageFetches,
     spy,
     sends: () => calls.filter((c) => c.method === "POST" && c.path.endsWith("/messages")),
     replies: () => calls.filter((c) => c.method === "POST" && c.path.endsWith("/replies")),

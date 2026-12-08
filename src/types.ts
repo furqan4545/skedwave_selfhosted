@@ -57,6 +57,14 @@ export interface Rule {
   followup_text: string | null; // kept while the switch is off, so turning it back on loses nothing
   /** Like the comment once the DM has gone out. Facebook login only; not comments from private accounts. */
   like_comment: boolean;
+  /** Send the link as a card with the page's picture and title, like a link preview. Needs a picture on the page and a message of 80 characters or less. */
+  link_picture: boolean;
+  /** What the page showed when last looked up, kept by the server: an https picture, "" for none, null when it couldn't be read. */
+  link_image?: string | null;
+  link_title?: string | null;
+  /** The link that lookup was for, and when it happened. */
+  link_meta_url?: string | null;
+  link_meta_at?: number | null;
   /** False for an automation saved only as a draft: it has never gone live and can't be turned on until it does. */
   published?: boolean;
   /** Edits saved as a draft of a live automation. The live version keeps answering until Go live. */
@@ -65,7 +73,7 @@ export interface Rule {
   updated_at: number;
 }
 
-export type RuleInput = Omit<Rule, "id" | "created_at" | "updated_at" | "media_alt_ids" | "published" | "draft">;
+export type RuleInput = Omit<Rule, "id" | "created_at" | "updated_at" | "media_alt_ids" | "published" | "draft" | "link_image" | "link_title" | "link_meta_url" | "link_meta_at">;
 
 /** What the editor holds while it's a draft: every field cleaned and capped, none required. */
 export type RuleDraft = Omit<RuleInput, "active">;
