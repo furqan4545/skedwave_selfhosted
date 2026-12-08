@@ -224,25 +224,110 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .media-grid [aria-pressed=true] .tick { display: grid; }
 .media-grid .kind { position: absolute; left: 0.375rem; bottom: 0.375rem; padding: 0 0.375rem; border-radius: 0.25rem; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 0.6875rem; font-weight: 600; line-height: 1.4; }
 
-/* ---------- live DM preview: the one element with personality */
+/* ---------- live preview: a phone showing the Instagram screens people will see.
+   Its colours are Instagram's own, light and dark, so the copy reads the way it will there. */
 .preview { position: sticky; top: 0; }
-@media (max-width: 52rem) { .preview { position: static; } }
-.preview-label { font-size: 0.8125rem; font-weight: 600; color: var(--secondary); margin-bottom: 0.5rem; }
-.phone { border-radius: 1.75rem; border: 1px solid var(--separator); background: var(--bg); padding: 1rem 0.875rem 1.25rem; font-size: 0.9375rem; line-height: 1.4; }
-.pv-section { font-size: 0.75rem; font-weight: 600; color: var(--secondary); margin-bottom: 0.5rem; }
-.pv-comment { display: grid; grid-template-columns: 1.75rem 1fr; gap: 0.5rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--separator); }
-.pv-dot { width: 1.75rem; height: 1.75rem; border-radius: 50%; background: var(--fill); }
-.pv-dot.me { background: var(--accent-soft); }
-.pv-comment p, .pv-reply p { overflow-wrap: anywhere; }
-.pv-reply { grid-column: 2; display: grid; grid-template-columns: 1.5rem 1fr; gap: 0.5rem; margin-top: 0.5rem; }
-.pv-reply .pv-dot { width: 1.5rem; height: 1.5rem; }
-.pv-thread { display: flex; flex-direction: column; gap: 0.375rem; padding-top: 0.875rem; }
-.pv-card { align-self: flex-start; max-width: 88%; border-radius: 1.125rem; background: var(--bubble-them); overflow: hidden; }
-.pv-card p { padding: 0.5rem 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.pv-btn { padding: 0.5rem 0.875rem; border-top: 1px solid var(--separator); text-align: center; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
-.pv-me { align-self: flex-end; max-width: 80%; border-radius: 1.125rem; padding: 0.5rem 0.875rem; background: var(--bubble-me); color: var(--on-bubble-me); overflow-wrap: anywhere; }
-.pv-note { align-self: center; font-size: 0.75rem; color: var(--secondary); padding: 0.25rem 0; }
-.pv-empty { color: var(--secondary); font-style: italic; }
+@media (max-width: 52rem) { .preview { position: static; max-width: 22rem; margin: 0 auto; width: 100%; } }
+.preview-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.75rem; }
+.preview-label { font-size: 0.8125rem; font-weight: 600; color: var(--secondary); }
+.preview-head .segmented span { min-height: 2.25rem; padding: 0 0.75rem; font-size: 0.875rem; }
+.pv-foot { margin-top: 0.625rem; text-align: center; font-size: 0.8125rem; color: var(--secondary); }
+.phone {
+  /* --ig-sub sits only on white; --ig-hint is the grey for text on the grey bubbles and fields (5.6:1). */
+  --ig-bg: #ffffff; --ig-text: #0c1014; --ig-sub: #737373; --ig-hint: #5e5e5e; --ig-bubble: #efefef; --ig-line: #dbdbdb; --ig-link: #0064e0; --ig-field: #efefef;
+  --ig-me: linear-gradient(160deg, #7650e8, #3b5bdb);
+  padding: 0.4375rem; border-radius: 2.75rem; background: #1d1d1f;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+@media (prefers-color-scheme: dark) {
+  .phone { --ig-bg: #000000; --ig-text: #f5f5f5; --ig-sub: #a8a8a8; --ig-hint: #a8a8a8; --ig-bubble: #262626; --ig-line: #363636; --ig-link: #8ab4f8; --ig-field: #262626; background: #2c2c2e; }
+}
+@media (prefers-contrast: more) {
+  .phone { --ig-sub: #4a4a4a; --ig-hint: #3d3d3d; --ig-link: #0050b3; --ig-line: #8e8e8e; }
+  @media (prefers-color-scheme: dark) { .phone { --ig-sub: #d0d0d0; --ig-hint: #d0d0d0; --ig-link: #b3d1ff; --ig-line: #8e8e8e; } }
+}
+.phone-screen {
+  /* As tall as the sheet leaves room for, so the whole phone stays in view beside the form. */
+  position: relative; display: flex; flex-direction: column; height: clamp(16rem, min(52rem, 100dvh - 2rem) - 17rem, 40rem); border-radius: 2.3125rem; overflow: hidden;
+  background: var(--ig-bg); color: var(--ig-text); font-size: 0.875rem; line-height: 1.35;
+}
+.phone-status { flex: none; display: flex; align-items: center; justify-content: space-between; height: 2.5rem; padding: 0 1.375rem 0 1.625rem; font-size: 0.8125rem; font-weight: 600; font-variant-numeric: tabular-nums; position: relative; z-index: 2; }
+/* Over the post's picture the status bar is white, as in the app. */
+.phone-screen:has(#pv-comments:not([hidden])) .phone-status { color: #fff; }
+.phone-island { position: absolute; left: 50%; top: 0.5625rem; width: 5.25rem; height: 1.4375rem; margin-left: -2.625rem; border-radius: 999px; background: #000; }
+.phone-batt { width: 1.375rem; height: 0.6875rem; border-radius: 0.1875rem; box-shadow: inset 0 0 0 1px currentColor; padding: 2px; opacity: 0.9; }
+.phone-batt::before { content: ""; display: block; width: 75%; height: 100%; border-radius: 1px; background: currentColor; }
+.ig { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ig b { font-weight: 600; }
+.ig .icon { font-size: 1.375rem; }
+.ig-av { flex: none; width: 2rem; height: 2rem; border-radius: 50%; background: var(--ig-bubble); display: grid; place-items: center; overflow: hidden; font-size: 0.8125rem; font-weight: 600; color: var(--ig-sub); }
+.ig-av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ig-composer { flex: none; display: flex; align-items: center; gap: 0.625rem; margin: 0.5rem 0.75rem 1rem; min-height: 2.5rem; padding: 0.25rem 0.875rem 0.25rem 0.25rem; border-radius: 999px; background: var(--ig-field); color: var(--ig-hint); }
+.ig-composer .ig-cam { width: 2rem; height: 2rem; border-radius: 50%; display: grid; place-items: center; background: #3797f0; color: #fff; }
+.ig-composer .ig-cam .icon { font-size: 1.125rem; }
+.ig-composer.plain { padding-left: 0.875rem; }
+
+/* comments: the sheet that rises over the post */
+.ig-comments { background: #111; position: relative; margin-top: -2.5rem; padding-top: 2.5rem; }
+.ig-post { position: absolute; inset: 0 0 auto; height: 42%; background: linear-gradient(160deg, #4a3a8c, #1f2a4d); color: rgba(255, 255, 255, 0.85); display: grid; place-items: center; font-size: 0.8125rem; font-weight: 600; }
+.ig-post img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ig-sheet { position: relative; margin-top: auto; height: 72%; display: flex; flex-direction: column; background: var(--ig-bg); border-radius: 1.125rem 1.125rem 0 0; }
+.ig-grabber { width: 2.5rem; height: 0.25rem; border-radius: 999px; background: var(--ig-line); margin: 0.5rem auto 0; }
+.ig-sheet-title { text-align: center; font-weight: 600; padding: 0.625rem 0 0.75rem; border-bottom: 1px solid var(--ig-line); }
+.ig-comment-list { flex: 1; padding: 0.875rem 0.75rem 0; display: flex; flex-direction: column; gap: 1rem; }
+.ig-c { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.625rem; align-items: start; }
+.ig-c.reply { margin-left: 2.625rem; }
+.ig-c.reply .ig-av { width: 1.5rem; height: 1.5rem; font-size: 0.6875rem; }
+.ig-c p { overflow-wrap: anywhere; }
+.ig-c .ig-time, .ig-c .ig-meta { color: var(--ig-sub); font-size: 0.75rem; }
+.ig-c .ig-meta { font-weight: 600; margin-top: 0.25rem; }
+.ig-c .icon { font-size: 0.875rem; color: var(--ig-sub); margin-top: 0.75rem; }
+
+/* DM thread */
+.ig-dm-head { flex: none; display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0.875rem 0.625rem 0.5rem; border-bottom: 1px solid var(--ig-line); }
+.ig-dm-head .ig-av { width: 1.75rem; height: 1.75rem; }
+.ig-dm-head .ig-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ig-dm-head .icons { display: flex; gap: 0.875rem; }
+.ig-thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; display: flex; flex-direction: column; gap: 0.25rem; padding: 0.75rem 0.75rem 0.25rem; }
+.ig-comment-list { overflow-y: auto; min-height: 0; scrollbar-width: none; }
+.ig-intro { display: grid; justify-items: center; gap: 0.125rem; padding: 0.75rem 0 1rem; text-align: center; }
+.ig-intro .ig-av { width: 4rem; height: 4rem; font-size: 1.375rem; margin-bottom: 0.375rem; }
+.ig-intro .ig-sub { color: var(--ig-sub); font-size: 0.8125rem; }
+.ig-intro .ig-pill { margin-top: 0.5rem; padding: 0.3125rem 0.875rem; border-radius: 0.5rem; background: var(--ig-field); font-size: 0.8125rem; font-weight: 600; }
+.ig-when { align-self: center; color: var(--ig-sub); font-size: 0.75rem; font-weight: 600; margin: auto 0 0.5rem; }
+.ig-row { display: flex; align-items: flex-end; gap: 0.5rem; }
+.ig-row .ig-av { width: 1.75rem; height: 1.75rem; font-size: 0.75rem; }
+.ig-row.me { justify-content: flex-end; margin-top: 0.25rem; }
+.ig-row + .ig-row:not(.me) { margin-top: 0.25rem; }
+.ig-card { max-width: 82%; border-radius: 1.375rem; background: var(--ig-bubble); overflow: hidden; }
+.ig-card > p { padding: 0.5625rem 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ig-card .ig-url { color: var(--ig-link); text-decoration: underline; text-underline-offset: 0.12em; }
+.ig-card-btn { padding: 0.5625rem 0.875rem; border-top: 1px solid var(--ig-line); text-align: center; font-weight: 600; color: var(--ig-link); overflow-wrap: anywhere; }
+.ig-me { max-width: 78%; border-radius: 1.375rem; padding: 0.5625rem 0.875rem; background: var(--ig-me); color: #fff; overflow-wrap: anywhere; }
+.pv-empty { color: var(--ig-hint); font-style: italic; }
+@media (forced-colors: active) { .phone, .phone-screen, .ig-card, .ig-me, .ig-composer { border: 1px solid CanvasText; } }
+
+/* ---------- picked post: say which one, and open it on Instagram */
+.media-chosen { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.75rem; margin-top: 0.5rem; padding: 0.375rem 0.25rem 0 0.5rem; }
+.media-chosen p { min-width: 0; flex: 1 1 12rem; overflow-wrap: anywhere; }
+.btn .icon { font-size: 1rem; }
+a.thumb-link { display: block; border-radius: 0.5rem; }
+a.thumb-link:hover img.thumb { opacity: 0.85; }
+.post-link { display: inline-flex; align-items: center; gap: 0.25rem; font-weight: 600; text-decoration: none; padding: 0.625rem 0; margin: -0.625rem 0; }
+.post-link:hover { text-decoration: underline; }
+.post-link .icon { font-size: 0.875rem; }
+
+/* ---------- drafts: the bar at the bottom of the editor, and the note on a live automation's draft */
+.sheet-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.75rem 1.5rem calc(0.75rem + env(safe-area-inset-bottom)); border-top: 1px solid var(--separator); background: var(--card); }
+.sheet-state { min-width: 0; flex: 1 1 12rem; font-size: 0.875rem; color: var(--secondary); overflow-wrap: anywhere; }
+.sheet-bar-actions { display: flex; gap: 0.5rem; }
+@media (max-width: 40rem) {
+  .sheet-bar { padding-left: 1rem; padding-right: 1rem; }
+  .sheet-state { flex-basis: 100%; }
+  .sheet-bar-actions { flex: 1; display: grid; grid-template-columns: 1fr 1fr; }
+}
+.draft-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 1rem; padding: 0.625rem 0.5rem 0.625rem 1rem; border-radius: var(--radius-sm); background: var(--accent-soft); }
+.draft-note p { flex: 1 1 16rem; font-size: 0.9375rem; }
 
 /* ---------- alert */
 .alert {
@@ -403,11 +488,15 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     <div class="sheet-head">
       <button type="button" class="btn plain" id="editor-cancel">Cancel</button>
       <h2 id="editor-title">New automation</h2>
-      <button type="submit" class="btn primary" id="save-rule">Save</button>
+      <span></span>
     </div>
     <div class="sheet-body">
       <div class="editor">
         <p class="form-error" id="form-error" role="alert" hidden></p>
+        <div class="draft-note" id="draft-note" hidden>
+          <p>You're editing a draft. The live version keeps answering comments until you press Go live.</p>
+          <button type="button" class="btn plain" id="discard-draft">Discard draft</button>
+        </div>
 
         <div>
           <label for="f-name">Name</label>
@@ -427,6 +516,10 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
               <button type="button" class="btn plain" id="media-refresh">Refresh</button>
             </div>
             <div class="media-grid" id="media-grid" role="group" aria-label="Your recent posts and Reels"></div>
+            <div class="media-chosen" id="media-chosen" hidden>
+              <p class="small"><span class="muted">Picked:</span> <span id="media-chosen-text"></span></p>
+              <a class="btn plain" id="media-open" target="_blank" rel="noopener noreferrer" aria-label="View on Instagram, the picked post (opens in a new tab)">View on Instagram</a>
+            </div>
           </div>
           <p class="error-text" id="err-media_id" tabindex="-1" hidden></p>
         </fieldset>
@@ -501,7 +594,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
         <fieldset>
           <legend>Reply in public</legend>
           <label class="visually-hidden" for="f-public">Public replies</label>
-          <textarea id="f-public" placeholder="Sent! Check your DMs" aria-describedby="public-help err-public_replies"></textarea>
+          <textarea id="f-public" maxlength="5000" placeholder="Sent! Check your DMs" aria-describedby="public-help err-public_replies"></textarea>
           <div class="label-row">
             <p class="help" id="public-help">Optional. Up to 10 replies, one per line, 300 characters each. One is picked at random each time.</p>
             <span class="counter" id="public-count"></span>
@@ -512,10 +605,6 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
         <fieldset>
           <legend>Options</legend>
           <div class="group">
-            <div class="switch-row">
-              <div><label for="f-active">Answer comments</label><p class="help" id="help-active">Off keeps the automation but stops it answering.</p></div>
-              <input id="f-active" type="checkbox" role="switch" class="switch" aria-describedby="help-active">
-            </div>
             <div class="switch-row">
               <div><label for="f-once_per_user">Once per person</label><p class="help" id="help-once">Someone who comments again doesn't get a second DM.</p></div>
               <input id="f-once_per_user" type="checkbox" role="switch" class="switch" aria-describedby="help-once">
@@ -533,17 +622,59 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
       </div>
 
       <aside class="preview" aria-labelledby="preview-label">
-        <p class="preview-label" id="preview-label">Preview</p>
-        <div class="phone" aria-live="off">
-          <p class="pv-section">Comment on your post</p>
-          <div class="pv-comment">
-            <span class="pv-dot"></span>
-            <p><strong>someone</strong> <span id="pv-comment"></span></p>
-            <div class="pv-reply" id="pv-reply" hidden><span class="pv-dot me"></span><p><strong>you</strong> <span id="pv-reply-text"></span></p></div>
+        <div class="preview-head">
+          <p class="preview-label" id="preview-label">Preview</p>
+          <div class="segmented" role="radiogroup" aria-label="Which screen">
+            <label><input type="radio" name="pv_screen" value="comments"><span>Comments</span></label>
+            <label><input type="radio" name="pv_screen" value="dm" checked><span>DM</span></label>
           </div>
-          <div class="pv-thread" id="pv-thread"></div>
         </div>
+        <div class="phone" aria-live="off">
+          <div class="phone-screen">
+            <div class="phone-status" aria-hidden="true"><span>9:41</span><span class="phone-island"></span><span class="phone-batt"></span></div>
+
+            <section class="ig ig-comments" id="pv-comments" aria-label="Comments on your post" hidden>
+              <div class="ig-post" id="pv-post"></div>
+              <div class="ig-sheet">
+                <span class="ig-grabber" aria-hidden="true"></span>
+                <p class="ig-sheet-title">Comments</p>
+                <div class="ig-comment-list">
+                  <div class="ig-c">
+                    <span class="ig-av" aria-hidden="true"></span>
+                    <div><p><b>someone</b> <span class="ig-time">1m</span></p><p id="pv-comment"></p><p class="ig-meta" aria-hidden="true">Reply</p></div>
+                    <span data-icon="heart"></span>
+                  </div>
+                  <div class="ig-c reply" id="pv-reply" hidden>
+                    <span class="ig-av" data-pv-av aria-hidden="true"></span>
+                    <div><p><b data-pv-name>you</b> <span class="ig-time">now</span></p><p id="pv-reply-text"></p><p class="ig-meta" aria-hidden="true">Reply</p></div>
+                    <span data-icon="heart"></span>
+                  </div>
+                </div>
+                <div class="ig-composer plain" aria-hidden="true">Add a comment…</div>
+              </div>
+            </section>
+
+            <section class="ig ig-dm" id="pv-dm" aria-label="Their DMs">
+              <div class="ig-dm-head" aria-hidden="true">
+                <span data-icon="back"></span>
+                <span class="ig-av" data-pv-av></span>
+                <span class="ig-name" data-pv-name>you</span>
+                <span class="icons"><span data-icon="phone"></span><span data-icon="video"></span></span>
+              </div>
+              <div class="ig-thread" id="pv-thread"></div>
+              <div class="ig-composer" aria-hidden="true"><span class="ig-cam"><span data-icon="camera"></span></span>Message…</div>
+            </section>
+          </div>
+        </div>
+        <p class="pv-foot" id="pv-foot"></p>
       </aside>
+    </div>
+    <div class="sheet-bar">
+      <p class="sheet-state" id="editor-state" role="status"></p>
+      <div class="sheet-bar-actions">
+        <button type="button" class="btn" id="save-draft" aria-keyshortcuts="Meta+S Control+S">Save draft</button>
+        <button type="button" class="btn primary" id="go-live">Go live</button>
+      </div>
     </div>
   </form>
 </dialog>
@@ -592,6 +723,12 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     info: [{ circle: [8, 8, 6.25] }, "M8 7.25v4", "M8 4.9v.05"],
     x: ["M4.75 4.75l6.5 6.5M11.25 4.75l-6.5 6.5"],
     pause: ["M6 4.5v7M10 4.5v7"],
+    external: ["M9.5 2.75h3.75V6.5", "M13.25 2.75 7.5 8.5", "M11.75 9.5v2.75a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1H6.5"],
+    back: ["M10 3 5 8l5 5"],
+    heart: ["M8 13.25S2.5 10 2.5 6.4A2.9 2.9 0 0 1 8 5a2.9 2.9 0 0 1 5.5 1.4C13.5 10 8 13.25 8 13.25z"],
+    phone: ["M5.1 2.5H3.6c-.6 0-1.1.5-1.1 1.1 0 5.4 4.5 9.9 9.9 9.9.6 0 1.1-.5 1.1-1.1v-1.5l-2.7-1.1-1.3 1.3a7.6 7.6 0 0 1-4.6-4.6l1.3-1.3z"],
+    video: ["M2.5 4.5h7.25c.4 0 .75.35.75.75v5.5c0 .4-.35.75-.75.75H2.5c-.4 0-.75-.35-.75-.75v-5.5c0-.4.35-.75.75-.75z", "M10.5 7l3.75-2.25v6.5L10.5 9"],
+    camera: ["M2.5 5.5h2.25l1-1.5h4.5l1 1.5h2.25v7h-11z", { circle: [8, 8.75, 2] }],
   };
   function icon(name) {
     const svg = document.createElementNS(SVG, "svg");
@@ -613,6 +750,11 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
   }
 
   const safeHttps = (u) => (typeof u === "string" && /^https:\/\//i.test(u) ? u : null);
+  /** A post's own page, only ever on instagram.com. */
+  const igUrl = (u) => {
+    const s = safeHttps(u);
+    try { return s && /(^|\.)instagram\.com$/i.test(new URL(s).hostname) ? s : null; } catch { return null; }
+  };
   const truncate = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
@@ -1005,11 +1147,14 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     $("#new-rule").hidden = rules.length === 0; // the empty state has its own button
     $("#rules").replaceChildren(...rules.map((r) => {
       const st = r.stats;
-      const sw = h("input", { type: "checkbox", class: "switch", role: "switch", "aria-label": r.name, "data-key": "toggle-" + r.id });
+      const name = r.name || "Untitled draft";
+      const draftOnly = r.published === false;
+      const post = r.media_id ? igUrl(r.media_permalink) : null;
+      const sw = h("input", { type: "checkbox", class: "switch", role: "switch", "aria-label": name, "data-key": "toggle-" + r.id });
       sw.checked = r.active;
       sw.addEventListener("change", async () => {
         const want = sw.checked;
-        try { await api(acc(`/rules/${r.id}`, accId), "PATCH", { active: want }); toast(want ? `“${truncate(r.name, 30)}” is on` : `“${truncate(r.name, 30)}” is off`); await refresh(); }
+        try { await api(acc(`/rules/${r.id}`, accId), "PATCH", { active: want }); toast(want ? `“${truncate(name, 30)}” is on` : `“${truncate(name, 30)}” is off`); await refresh(); }
         catch (e) { sw.checked = !want; toast(e.message); }
       });
       const words = r.match_mode === "any"
@@ -1019,16 +1164,21 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
       if (r.track_clicks) stats.push(plural(st.clicks, "link open", "link opens"));
       if (st.failed) stats.push(`${st.failed} failed`);
       return h("li", {},
-        h("article", { class: "card rule" + (r.active ? "" : " off"), "aria-label": r.name },
-          thumb(r),
+        h("article", { class: "card rule" + (r.active ? "" : " off"), "aria-label": name },
+          // The picture opens the post too; the text link below is the one keyboards and screen readers get.
+          post ? h("a", { class: "thumb-link", href: post, target: "_blank", rel: "noopener noreferrer", tabindex: "-1", "aria-hidden": "true" }, thumb(r)) : thumb(r),
           h("div", { class: "rule-main" },
-            h("div", { class: "rule-title" }, h("h3", {}, r.name), r.active ? null : h("span", { class: "status" }, "Off")),
-            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : ""),
+            h("div", { class: "rule-title" }, h("h3", {}, name),
+              draftOnly ? h("span", { class: "status" }, "Draft") : r.active ? null : h("span", { class: "status" }, "Off"),
+              !draftOnly && r.draft ? h("span", { class: "status warn" }, "Draft not live") : null),
+            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "",
+              post ? [" · ", h("a", { class: "post-link", href: post, target: "_blank", rel: "noopener noreferrer", "aria-label": `View on Instagram, the post for “${truncate(name, 40)}” (opens in a new tab)` }, "View on Instagram", icon("external"))] : null),
             h("div", { class: "chips" }, words),
             h("p", { class: "stats" }, stats.join(" · ")),
           ),
           h("div", { class: "rule-actions" },
-            h("label", { class: "switch-hit" }, sw),
+            // A draft that never went live turns on only through Go live, so it has no switch.
+            draftOnly ? h("span") : h("label", { class: "switch-hit" }, sw),
             h("div", { class: "rule-buttons" },
               h("button", { class: "btn", type: "button", "data-key": "reuse-" + r.id, onclick: (e) => openEditor(r, e.currentTarget, { reuse: true }) }, "Reuse"),
               h("button", { class: "btn", type: "button", "data-key": "edit-" + r.id, onclick: (e) => openEditor(r, e.currentTarget) }, "Edit"),
@@ -1195,12 +1345,14 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
   });
 
   /* ------------------------------------------------------------- editor */
-  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "" };
+  /** `session` changes each time the editor opens, so a save that finishes later can tell it's no longer wanted. `saving` stops a second save while one is on its way. */
+  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false };
   const F = (id) => $("#f-" + id);
   const radio = (name) => { const r = $(`#editor input[name="${name}"]:checked`); return r ? r.value : null; };
   const setRadio = (name, value) => { const r = $(`#editor input[name="${name}"][value="${value}"]`); if (r) r.checked = true; };
   const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public" };
 
+  const nameOf = (r) => r.name || "Untitled draft";
   const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true };
 
   /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
@@ -1210,14 +1362,26 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
    * `reuse`: start a new automation from a copy of `rule`. Messages, buttons, keywords, link
    * and replies come along; the post doesn't. It always starts on One post with nothing picked:
    * reuse is for a new video, and a copy left on Any post with the same keyword would never
-   * fire, because the older automation answers first. It starts on.
+   * fire, because the older automation answers first.
+   * A live automation with a saved draft opens on the draft.
    */
   function openEditor(rule, trigger, { reuse = false } = {}) {
-    const r = !rule ? NEW_RULE : reuse ? { ...rule, name: `${rule.name.slice(0, 75)} copy`, active: true, media_id: null } : rule;
-    ed.rule = reuse ? null : rule; ed.account = state.current; ed.triggerKey = keyOf(trigger);
+    ed.session++; ed.saving = false;
+    ed.account = state.current; ed.triggerKey = keyOf(trigger);
+    fillEditor(rule, { reuse });
+    $("#editor").showModal();
+    // After showModal: a closed dialog isn't laid out, so scrolling before it does nothing.
+    $(".sheet-body").scrollTop = 0;
+    pinThread();
+    if (!ed.rule) F("name").focus(); else $("#editor-cancel").focus();
+  }
+
+  function fillEditor(rule, { reuse = false, live = false } = {}) {
+    const base = rule && rule.draft && !live ? { ...rule, ...rule.draft } : rule;
+    const r = !rule ? NEW_RULE : reuse ? { ...base, name: `${nameOf(base).slice(0, 75)} copy`, media_id: null } : base;
+    ed.rule = reuse ? null : rule; ed.reuse = reuse;
     ed.keywords = [...r.keywords];
     ed.media = r.media_id ? { id: r.media_id, permalink: r.media_permalink, thumb: r.media_thumb, caption: r.media_caption } : null;
-    $("#editor-title").textContent = reuse ? "Reuse automation" : rule ? "Edit automation" : "New automation";
     F("name").value = r.name;
     F("keyword").value = "";
     F("opener_text").value = r.opener_text || "";
@@ -1226,21 +1390,34 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     F("link_button").value = r.link_button;
     F("link_url").value = r.link_url;
     F("public").value = r.public_replies.join("\n");
-    F("active").checked = r.active;
     F("once_per_user").checked = r.once_per_user;
     F("track_clicks").checked = r.track_clicks;
     setRadio("scope", r.media_id || reuse ? "one" : "any");
     setRadio("match_mode", r.match_mode);
     setRadio("flow", r.flow);
-    $("#editor-foot").hidden = !ed.rule;
+    showScreen("dm");
     clearErrors();
     renderChips();
     sync();
     publicCheck();
     ed.snapshot = JSON.stringify(collect());
-    $(".sheet-body").scrollTop = 0;
-    $("#editor").showModal();
-    if (!ed.rule) F("name").focus(); else $("#editor-cancel").focus();
+    editorChrome();
+  }
+
+  /** Title, the draft note, the delete button and the status line: everything that follows what's saved. */
+  function editorChrome() {
+    const r = ed.rule;
+    $("#editor-title").textContent = !r ? (ed.reuse ? "Reuse automation" : "New automation") : r.published === false ? "Edit draft" : "Edit automation";
+    $("#draft-note").hidden = !(r && r.published !== false && r.draft);
+    $("#editor-foot").hidden = !r;
+    editorState();
+  }
+  function editorState() {
+    const r = ed.rule;
+    let text = !r ? "Not saved yet" : r.published === false ? "Draft · not live" : (r.active ? "Live" : "Off") + (r.draft ? " · your draft isn't live yet" : "");
+    if (r && dirty()) text += " · unsaved changes";
+    const el = $("#editor-state");
+    if (el.textContent !== text) el.textContent = text;
   }
 
   function collect() {
@@ -1249,7 +1426,6 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     const media = scope === "one" ? ed.media : null;
     return {
       name: F("name").value,
-      active: F("active").checked,
       media_id: media ? media.id : null,
       media_permalink: media ? media.permalink : null,
       media_thumb: media ? media.thumb : null,
@@ -1271,8 +1447,9 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
   const dirty = () => JSON.stringify(collect()) !== ed.snapshot;
 
   async function closeEditor(force) {
+    if (!force && ed.saving) return; // a save is on its way: close once it's done
     if (!force && dirty()) {
-      const ok = await confirmAction({ title: "Discard your changes?", text: "What you changed in this automation won't be saved.", action: "Discard" });
+      const ok = await confirmAction({ title: "Discard your changes?", text: "What you changed since the last save will be lost. To keep it, cancel and press Save draft.", action: "Discard" });
       if (!ok) return;
     }
     $("#editor").close();
@@ -1314,7 +1491,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     counters();
     preview();
   }
-  $$('#editor input[type=radio]').forEach((r) => r.addEventListener("change", () => { clearError(r.name === "scope" ? "media_id" : r.name); sync(); }));
+  $$('#editor input[type=radio]:not([name="pv_screen"])').forEach((r) => r.addEventListener("change", () => { clearError(r.name === "scope" ? "media_id" : r.name); sync(); }));
 
   function counters() {
     for (const c of $$("#editor .counter[data-for]")) {
@@ -1425,28 +1602,107 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
   }
   $("#media-refresh").addEventListener("click", (e) => busy(e.currentTarget, () => loadMedia(true)));
 
-  /* live preview */
-  function bubbleText(value, placeholder) {
-    return value.trim() ? h("p", {}, value) : h("p", { class: "pv-empty" }, placeholder);
+  /* live preview: the Instagram screens, as the person who commented sees them */
+  $$("[data-icon]").forEach((el) => el.replaceWith(icon(el.dataset.icon)));
+  $("#media-open").append(icon("external"));
+
+  /** The account's picture, or its first letter. */
+  function avatar(a) {
+    const pic = a && safeHttps(a.picture);
+    const letter = String((a && a.username) || "?").slice(0, 1).toUpperCase();
+    if (!pic) return letter;
+    const img = h("img", { src: pic, alt: "", referrerpolicy: "no-referrer" });
+    img.addEventListener("error", () => img.replaceWith(letter));
+    return img;
   }
-  function card(text, placeholder, button, buttonPlaceholder) {
-    return h("div", { class: "pv-card" }, bubbleText(text, placeholder), h("div", { class: "pv-btn" }, button.trim() || buttonPlaceholder));
+  const pv = { who: "", post: "" };
+  /** Who "you" are and which post: rebuilt only when they change, so pictures don't flicker while typing. */
+  function previewFrame(a) {
+    const who = a ? `${a.username}|${a.picture}` : "";
+    if (who !== pv.who) {
+      pv.who = who;
+      $$("[data-pv-name]").forEach((el) => { el.textContent = (a && a.username) || "you"; });
+      $$("[data-pv-av]").forEach((el) => el.replaceChildren(avatar(a)));
+    }
+    const m = radio("scope") === "one" ? ed.media : null;
+    const src = m ? safeHttps(m.thumb) : null;
+    const post = m ? `${m.id}|${src}` : "any";
+    if (post !== pv.post) {
+      pv.post = post;
+      const box = $("#pv-post");
+      box.replaceChildren(src ? "" : m ? "Your post" : "Any of your posts");
+      if (src) {
+        const img = h("img", { src, alt: "", referrerpolicy: "no-referrer" });
+        img.addEventListener("error", () => img.replaceWith(m.caption ? truncate(m.caption, 60) : "Your post"));
+        box.append(img);
+      }
+    }
+  }
+  /** A message with a button, Instagram's button card. {link} shows as the link it becomes. */
+  function igCard(text, placeholder, button, buttonPlaceholder, link) {
+    const body = !text.trim()
+      ? h("p", { class: "pv-empty" }, placeholder)
+      : h("p", {}, link ? text.split("{link}").flatMap((part, i) => (i ? [h("span", { class: "ig-url" }, link), part] : [part])) : text);
+    return h("div", { class: "ig-card" }, body, h("div", { class: "ig-card-btn" }, button.trim() || buttonPlaceholder));
   }
   function preview() {
     const v = collect();
+    const a = currentAccount();
+    previewFrame(a);
     $("#pv-comment").textContent = v.match_mode === "any" ? "Love this!" : (v.keywords[0] || "LINK");
     $("#pv-reply").hidden = !v.public_replies.length;
     $("#pv-reply-text").textContent = v.public_replies[0] || "";
-    const thread = [h("p", { class: "pv-note" }, "In their DMs")];
+    const me = (a && a.username) || "you";
+    const them = (node) => h("div", { class: "ig-row" }, h("span", { class: "ig-av", "aria-hidden": "true" }, avatar(a)), node);
+    const thread = [
+      h("div", { class: "ig-intro", "aria-hidden": "true" },
+        h("span", { class: "ig-av" }, avatar(a)),
+        h("p", {}, h("b", {}, (a && a.name) || me)),
+        h("p", { class: "ig-sub" }, `${me} · Instagram`),
+        h("span", { class: "ig-pill" }, "View profile")),
+      h("p", { class: "ig-when", "aria-hidden": "true" }, "Today 9:41"),
+    ];
     if (v.flow === "opener") {
-      thread.push(card(v.opener_text, "Your first message", v.opener_button, "Send me the link"));
-      thread.push(h("div", { class: "pv-me" }, v.opener_button.trim() || "Send me the link"));
+      thread.push(them(igCard(v.opener_text, "Your first message", v.opener_button, "Send me the link")));
+      thread.push(h("div", { class: "ig-row me" }, h("div", { class: "ig-me" }, v.opener_button.trim() || "Send me the link")));
     }
     // {link} shows as it will in the DM: a counted link is this app's short address.
-    const shown = v.track_clicks ? `${location.origin}/l/…` : v.link_url.trim() || "https://…";
-    thread.push(card(v.link_text.replaceAll("{link}", () => shown), "Your message", v.link_button, "Open link"));
-    if (v.public_replies.length > 1) thread.push(h("p", { class: "pv-note" }, `Public reply picked from ${v.public_replies.length} options`));
+    const shown = v.track_clicks ? `${location.host}/l/…` : v.link_url.trim() || "https://…";
+    thread.push(them(igCard(v.link_text, "Your message", v.link_button, "Open link", shown)));
     $("#pv-thread").replaceChildren(...thread);
+    pinThread();
+    $("#pv-foot").textContent = v.public_replies.length > 1 ? `Each comment gets one of your ${v.public_replies.length} public replies, picked at random.` : "";
+    renderChosen();
+    editorState();
+  }
+
+  /** Like the app: the newest message is in view. Only works once the DM screen is laid out, so it's also called after opening and switching. */
+  function pinThread() { const box = $("#pv-thread"); box.scrollTop = box.scrollHeight; }
+
+  /* which preview screen: the one for the part being edited */
+  function showScreen(name) {
+    setRadio("pv_screen", name);
+    $("#pv-comments").hidden = name !== "comments";
+    $("#pv-dm").hidden = name !== "dm";
+    if (name === "dm") pinThread();
+  }
+  $$('#editor input[name="pv_screen"]').forEach((r) => r.addEventListener("change", () => showScreen(r.value)));
+  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm" };
+  $("#editor").addEventListener("focusin", (e) => {
+    const name = SCREEN_FOR[e.target.id] || (e.target.name === "match_mode" ? "comments" : e.target.name === "flow" ? "dm" : null);
+    if (name && radio("pv_screen") !== name) showScreen(name);
+  });
+
+  /** Under the picker: which post is picked, with a link to open it on Instagram. */
+  function renderChosen() {
+    const m = radio("scope") === "one" ? ed.media : null;
+    $("#media-chosen").hidden = !m;
+    if (!m) return;
+    $("#media-chosen-text").textContent = m.caption ? truncate(m.caption, 90) : "A post with no caption";
+    const link = $("#media-open"), href = igUrl(m.permalink);
+    link.hidden = !href;
+    if (href) link.href = href;
+    else link.removeAttribute("href");
   }
 
   /* errors */
@@ -1476,27 +1732,98 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     }
   }
 
-  $("#editor-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
+  // Nothing is saved by pressing Return in a field: Go live starts sending DMs, so it takes a click.
+  $("#editor-form").addEventListener("submit", (e) => e.preventDefault());
+
+  function showSaveError(ex) {
+    if (ex.status === 422 && ex.data && ex.data.errors) showErrors(ex.data.errors);
+    else { const fe = $("#form-error"); fe.textContent = ex.message; fe.hidden = false; }
+  }
+  /**
+   * The saved automation as the server now has it, so the next save updates it. `known` is what
+   * the save just changed; it wins over the list, which may be old if the refresh failed.
+   */
+  async function reloadRule(id, known, base) {
+    await refresh();
+    const fresh = state.current === ed.account && state.ov && state.ov.rules.find((x) => x.id === id);
+    return { ...(fresh || base), ...known };
+  }
+  /** Run one save at a time, with both buttons showing it's busy. False when this editor was closed or reopened meanwhile. */
+  async function saving(fn) {
+    if (ed.saving) return;
+    const session = ed.session, btns = [$("#save-draft"), $("#go-live")];
+    ed.saving = true;
+    btns.forEach((b) => b.setAttribute("aria-busy", "true"));
+    try { await fn(() => ed.session === session && $("#editor").open); }
+    finally {
+      if (ed.session === session) ed.saving = false;
+      btns.forEach((b) => b.removeAttribute("aria-busy"));
+    }
+  }
+
+  $("#go-live").addEventListener("click", () => saving(async (current) => {
     clearErrors();
     publicCheck();
-    const body = collect();
+    const body = { ...collect(), active: true };
     if (radio("scope") === "one" && !ed.media) return showErrors({ media_id: "Pick a post, or choose Any post." });
     if (!$("#err-public_replies").hidden) return showErrors({});
-    await busy($("#save-rule"), async () => {
+    try {
+      if (ed.rule) await api(acc(`/rules/${ed.rule.id}`, ed.account), "PUT", body);
+      else await api(acc("/rules", ed.account), "POST", body);
+      if (!current()) return refresh();
+      await closeEditor(true);
+      toast(`“${truncate(body.name, 30)}” is live`);
+      await refresh();
+      // The first automation hides the empty state's button that had focus: move to the list's.
+      if (focusLost()) focusAfterEditor();
+    } catch (ex) { if (current()) showSaveError(ex); else toast(ex.message); }
+  }));
+
+  function saveDraft() {
+    return saving(async (current) => {
+      clearErrors();
+      const body = collect();
+      // What was sent is what's saved: anything typed while it's on its way still counts as unsaved.
+      const sent = JSON.stringify(body);
       try {
-        if (ed.rule) await api(acc(`/rules/${ed.rule.id}`, ed.account), "PUT", body);
-        else await api(acc("/rules", ed.account), "POST", body);
-        ed.snapshot = JSON.stringify(collect());
-        await closeEditor(true);
-        toast(ed.rule ? "Automation saved" : "Automation created");
-        await refresh();
-        // The first automation hides the empty state's button that had focus: move to the list's.
-        if (focusLost()) focusAfterEditor();
-      } catch (ex) {
-        if (ex.status === 422 && ex.data && ex.data.errors) showErrors(ex.data.errors);
-        else { const fe = $("#form-error"); fe.textContent = ex.message; fe.hidden = false; }
-      }
+        const r = ed.rule
+          ? await api(acc(`/rules/${ed.rule.id}?draft=1`, ed.account), "PUT", body)
+          : await api(acc("/rules?draft=1", ed.account), "POST", body);
+        if (!current()) return refresh();
+        // Known at once, so a second save updates this automation instead of making another.
+        const known = ed.rule ? { draft: r.unchanged ? null : body } : { id: r.id, active: false, published: false, draft: null };
+        const base = ed.rule || { ...NEW_RULE, ...body };
+        ed.rule = { ...base, ...known };
+        ed.snapshot = sent;
+        ed.reuse = false;
+        editorChrome();
+        toast(r.unchanged ? "No changes from the live version" : "Draft saved");
+        const fresh = await reloadRule(r.id, known, base);
+        if (current()) { ed.rule = fresh; editorChrome(); }
+      } catch (ex) { if (current()) showSaveError(ex); else toast(ex.message); }
+    });
+  }
+  $("#save-draft").addEventListener("click", () => saveDraft());
+  // Command-S (Ctrl+S) saves a draft, as in any editor.
+  $("#editor").addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveDraft(); }
+  });
+
+  $("#discard-draft").addEventListener("click", async () => {
+    const rule = ed.rule;
+    if (!rule || !rule.draft || ed.saving) return;
+    const ok = await confirmAction({ title: "Discard this draft?", text: "The editor goes back to the live version. The live automation isn't changed.", action: "Discard" });
+    if (!ok || ed.rule !== rule) return;
+    await saving(async (current) => {
+      try {
+        await api(acc(`/rules/${rule.id}/draft`, ed.account), "DELETE");
+        const fresh = await reloadRule(rule.id, { draft: null }, rule);
+        if (!current()) return;
+        fillEditor(fresh, { live: true });
+        pinThread();
+        $("#editor-cancel").focus();
+        toast("Draft discarded");
+      } catch (ex) { if (current()) showSaveError(ex); else toast(ex.message); }
     });
   });
 
@@ -1504,7 +1831,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
     // Read the button before anything is awaited: currentTarget is gone afterwards.
     const btn = e.currentTarget, rule = ed.rule, accId = ed.account;
     if (!rule) return;
-    const ok = await confirmAction({ title: `Delete “${truncate(rule.name, 40)}”?`, text: "It stops answering comments right away, and its counts are lost. This can't be undone.", action: "Delete" });
+    const ok = await confirmAction({ title: `Delete “${truncate(nameOf(rule), 40)}”?`, text: "It stops answering comments right away, and its counts are lost. This can't be undone.", action: "Delete" });
     if (!ok) return;
     await busy(btn, async () => {
       try {

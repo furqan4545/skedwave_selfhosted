@@ -929,3 +929,79 @@ describe("daily health check", () => {
     expect(g.calls.filter((c) => c.method === "POST" && c.path === "/1013/subscribed_apps").length).toBe(before + 1);
   });
 });
+
+describe("drafts", () => {
+  it("keeps a new automation saved as a draft off until it goes live, with every field checked then", async () => {
+    const { g, cookie } = await setup("1501");
+    // Half-written: no name, no link. A draft is saved anyway, and it's off.
+    const d = await api(cookie, "POST", "/accounts/1501/rules?draft=1", { name: "", keywords: ["guide"], link_text: "", link_url: "" });
+    expect(d.status).toBe(200);
+    const draftId = d.data.id as number;
+    await postWebhook(commentHook("1501", { id: "C1", text: "guide", from: "U1" }));
+    await drain("1501");
+    expect(g.sends()).toHaveLength(0);
+    const ov = (await api(cookie, "GET", "/accounts/1501/overview")).data;
+    expect(ov.rules.find((r: any) => r.id === draftId)).toMatchObject({ published: false, active: false, draft: null, keywords: ["guide"], name: "" });
+    expect((await api(cookie, "POST", "/accounts/1501/test", { text: "guide" })).data.rule).toBeNull();
+    // The list's switch can't turn on something that was never checked.
+    const on = await api(cookie, "PATCH", `/accounts/1501/rules/${draftId}`, { active: true });
+    expect(on.status).toBe(409);
+    expect(on.data.error).toMatch(/Go live/);
+    // Saving the draft again updates the same row.
+    expect((await api(cookie, "PUT", `/accounts/1501/rules/${draftId}?draft=1`, { name: "Guide", keywords: ["guide"] })).data.id).toBe(draftId);
+    // Go live checks it like any automation.
+    const bad = await api(cookie, "PUT", `/accounts/1501/rules/${draftId}`, { name: "Guide", keywords: ["guide"] });
+    expect(bad.status).toBe(422);
+    expect(bad.data.errors).toMatchObject({ link_url: expect.any(String) });
+    expect((await api(cookie, "PUT", `/accounts/1501/rules/${draftId}`, { ...RULE, name: "Guide", keywords: ["guide"] })).status).toBe(200);
+    await postWebhook(commentHook("1501", { id: "C2", text: "guide", from: "U2" }));
+    await drain("1501");
+    expect(g.sends()).toHaveLength(1);
+    const after = (await api(cookie, "GET", "/accounts/1501/overview")).data.rules.find((r: any) => r.id === draftId);
+    expect(after).toMatchObject({ published: true, active: true, draft: null, name: "Guide" });
+  });
+
+  it("keeps the live version answering while its draft waits, and sends the draft once it goes live", async () => {
+    const { g, cookie, ruleId } = await setup("1502");
+    const edit = { ...RULE, link_text: "The new guide is here", keywords: ["link", "guide"] };
+    const d = await api(cookie, "PUT", `/accounts/1502/rules/${ruleId}?draft=1`, edit);
+    expect(d.data).toMatchObject({ ok: true, id: ruleId, unchanged: false });
+    await postWebhook(commentHook("1502", { id: "C1", text: "link", from: "U1" }));
+    await postWebhook(commentHook("1502", { id: "C2", text: "guide", from: "U2" }));
+    await drain("1502");
+    // The live version answered; the draft's new keyword didn't.
+    expect(g.sends()).toHaveLength(1);
+    expect(g.sends()[0].body.message.attachment.payload.text).toBe(RULE.link_text);
+    let rule = (await api(cookie, "GET", "/accounts/1502/overview")).data.rules[0];
+    expect(rule).toMatchObject({ published: true, active: true, link_text: RULE.link_text, draft: { link_text: "The new guide is here", keywords: ["link", "guide"] } });
+
+    // A draft that's the live version again isn't kept.
+    expect((await api(cookie, "PUT", `/accounts/1502/rules/${ruleId}?draft=1`, { ...RULE, opener_text: "", opener_button: "" })).data.unchanged).toBe(true);
+    expect((await api(cookie, "GET", "/accounts/1502/overview")).data.rules[0].draft).toBeNull();
+    // Discarding leaves the live version as it was.
+    await api(cookie, "PUT", `/accounts/1502/rules/${ruleId}?draft=1`, edit);
+    expect((await api(cookie, "DELETE", `/accounts/1502/rules/${ruleId}/draft`)).status).toBe(200);
+    rule = (await api(cookie, "GET", "/accounts/1502/overview")).data.rules[0];
+    expect(rule).toMatchObject({ draft: null, link_text: RULE.link_text, active: true });
+
+    // Go live with the edit: the draft is gone and the new message goes out.
+    await api(cookie, "PUT", `/accounts/1502/rules/${ruleId}?draft=1`, edit);
+    expect((await api(cookie, "PUT", `/accounts/1502/rules/${ruleId}`, edit)).status).toBe(200);
+    rule = (await api(cookie, "GET", "/accounts/1502/overview")).data.rules[0];
+    expect(rule).toMatchObject({ draft: null, link_text: "The new guide is here", active: true, published: true });
+    await postWebhook(commentHook("1502", { id: "C3", text: "guide", from: "U3" }));
+    await drain("1502");
+    expect(g.sends()).toHaveLength(2);
+    expect(g.sends()[1].body.message.attachment.payload.text).toBe("The new guide is here");
+  });
+
+  it("keeps every line of a draft, even past the limits Go live checks", async () => {
+    const { cookie, ruleId } = await setup("1503");
+    const replies = Array.from({ length: 12 }, (_, i) => `Reply ${i + 1}`);
+    await api(cookie, "PUT", `/accounts/1503/rules/${ruleId}?draft=1`, { ...RULE, public_replies: replies });
+    expect((await api(cookie, "GET", "/accounts/1503/overview")).data.rules[0].draft.public_replies).toEqual(replies);
+    const live = await api(cookie, "PUT", `/accounts/1503/rules/${ruleId}`, { ...RULE, public_replies: replies });
+    expect(live.status).toBe(422);
+    expect(live.data.errors.public_replies).toMatch(/up to 10/);
+  });
+});

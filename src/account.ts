@@ -3,9 +3,9 @@ import { seal, unseal } from "./crypto";
 import * as graph from "./graph";
 import type { GraphCreds, GraphError, GraphResult, OutMessage } from "./graph";
 import { pickRule, pickVariant } from "./match";
-import { validateRule, type FieldErrors } from "./validate";
+import { cleanDraft, sameAsLive, validateRule, type FieldErrors } from "./validate";
 import { limitsFrom } from "./types";
-import type { DiscoveredAccount, Env, IngestBatch, LoginMode, Rule } from "./types";
+import type { DiscoveredAccount, Env, IngestBatch, LoginMode, Rule, RuleDraft } from "./types";
 
 /**
  * One Durable Object per connected Instagram account. It owns everything about that
@@ -106,6 +106,13 @@ const MIGRATIONS: string[][] = [
     // Meta refused the button for this tap: the next try sends the plain text straight away.
     `ALTER TABLE taps ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0`,
   ],
+  [
+    // Drafts. Edits to a live automation saved as a draft sit in `draft` while the live
+    // version keeps answering. A new automation saved as a draft is a row that has never
+    // gone live (published = 0); it stays off until Go live.
+    `ALTER TABLE rules ADD COLUMN draft TEXT`,
+    `ALTER TABLE rules ADD COLUMN published INTEGER NOT NULL DEFAULT 1`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -116,6 +123,7 @@ interface RuleRow extends Record<string, SqlStorageValue> {
   media_caption: string | null; media_alt_ids: string; match_mode: string; keywords: string; public_replies: string; flow: string;
   opener_text: string | null; opener_button: string | null; link_text: string; link_url: string; link_button: string;
   track_clicks: number; once_per_user: number; created_at: number; updated_at: number; live_url: string | null;
+  draft: string | null; published: number;
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
@@ -153,9 +161,21 @@ const parseList = (v: string): string[] => {
   }
 };
 
+const parseDraft = (v: string | null): RuleDraft | null => {
+  if (!v) return null;
+  try {
+    const x = JSON.parse(v);
+    return x && typeof x === "object" && !Array.isArray(x) ? cleanDraft(x) : null;
+  } catch {
+    return null;
+  }
+};
+
 function toRule(r: RuleRow): Rule {
   return {
     ...r,
+    published: !!r.published,
+    draft: parseDraft(r.draft),
     active: !!r.active,
     media_alt_ids: parseList(r.media_alt_ids),
     match_mode: r.match_mode as Rule["match_mode"],
@@ -1240,7 +1260,8 @@ export class AccountDO extends DurableObject<Env> {
       const before = id ? this.rule(id) : undefined;
       if (slides) altIds = slides;
       // Meta didn't answer: keep what we knew about this post rather than forget its slides.
-      else if (before && before.media_id === r.media_id) altIds = before.media_alt_ids;
+      // (A draft that never went live never checked its post, so it has nothing to keep.)
+      else if (before && before.published !== false && before.media_id === r.media_id) altIds = before.media_alt_ids;
       else return { ok: false, errors: { media_id: "Couldn't check this post with Instagram. Try again in a minute." } };
     }
     const cols = [
@@ -1248,26 +1269,75 @@ export class AccountDO extends DurableObject<Env> {
       JSON.stringify(r.keywords), JSON.stringify(r.public_replies), r.flow, r.opener_text, r.opener_button,
       r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0,
     ];
-    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user`;
+    // Going live publishes the automation and replaces any draft it had.
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, published, draft`;
+    cols.push(1, null);
     let ruleId: number;
     if (id) {
-      const set = names.split(", ").map((n) => `${n} = ?`).join(", ");
-      const changed = this.sql.exec(`UPDATE rules SET ${set}, updated_at = ? WHERE id = ?`, ...cols, now, id).rowsWritten;
+      const changed = this.updateRule(names, cols, now, id);
       if (!changed) return { ok: false, errors: { name: "This automation no longer exists." } };
       ruleId = id;
-    } else {
-      // Disconnecting wipes this database, numbering included. The first automation gets a
-      // number from the clock (the rest count on from it), so a tracked link in a DM from
-      // before the reconnect can't lead to a new automation that got the same number.
-      const firstId = this.kv("rule_ids_from") ? null : now;
-      ruleId = this.sql.exec<{ id: number }>(
-        `INSERT INTO rules (id, ${names}, created_at, updated_at) VALUES (?, ${cols.map(() => "?").join(", ")}, ?, ?) RETURNING id`,
-        firstId, ...cols, now, now,
-      ).one().id;
-      if (firstId) this.setKv("rule_ids_from", ruleId);
-    }
+    } else ruleId = this.insertRule(names, cols, now);
     this.rulesCache = null;
     return { ok: true, id: ruleId };
+  }
+
+  /**
+   * Save the editor as a draft. Nothing is checked beyond cleaning, and nothing goes live:
+   * a new automation becomes a row that stays off until Go live, and edits to a live one
+   * are kept beside it while the live version keeps answering. A draft that matches the
+   * live version again clears the draft (`unchanged`).
+   */
+  async saveDraft(input: unknown, id?: number): Promise<{ ok: true; id: number; unchanged?: boolean } | { ok: false; errors: FieldErrors }> {
+    this.ready();
+    const d = cleanDraft(input);
+    const now = Date.now();
+    if (id) {
+      const before = this.rule(id);
+      if (!before) return { ok: false, errors: { name: "This automation no longer exists." } };
+      if (before.published) {
+        const unchanged = sameAsLive(d, cleanDraft(before));
+        this.sql.exec(`UPDATE rules SET draft = ? WHERE id = ?`, unchanged ? null : JSON.stringify(d), id);
+        this.rulesCache = null;
+        return { ok: true, id, unchanged };
+      }
+    }
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, published, draft`;
+    const cols = [
+      d.name, 0, d.media_id, d.media_permalink, d.media_thumb, d.media_caption, d.match_mode, JSON.stringify(d.keywords),
+      JSON.stringify(d.public_replies), d.flow, d.opener_text, d.opener_button, d.link_text, d.link_url, d.link_button,
+      d.track_clicks ? 1 : 0, d.once_per_user ? 1 : 0, 0, null,
+    ];
+    const ruleId = id ? (this.updateRule(names, cols, now, id, "published = 0") ? id : 0) : this.insertRule(names, cols, now);
+    if (!ruleId) return { ok: false, errors: { name: "This automation no longer exists." } };
+    this.rulesCache = null;
+    return { ok: true, id: ruleId };
+  }
+
+  /** Drop a live automation's draft; the live version is untouched. */
+  async discardDraft(id: number) {
+    this.ready();
+    this.sql.exec(`UPDATE rules SET draft = NULL WHERE id = ? AND published = 1`, id);
+    this.rulesCache = null;
+    return { ok: true };
+  }
+
+  private updateRule(names: string, cols: SqlStorageValue[], now: number, id: number, where = "1"): boolean {
+    const set = names.split(", ").map((n) => `${n} = ?`).join(", ");
+    return this.sql.exec(`UPDATE rules SET ${set}, updated_at = ? WHERE id = ? AND ${where}`, ...cols, now, id).rowsWritten > 0;
+  }
+
+  private insertRule(names: string, cols: SqlStorageValue[], now: number): number {
+    // Disconnecting wipes this database, numbering included. The first automation gets a
+    // number from the clock (the rest count on from it), so a tracked link in a DM from
+    // before the reconnect can't lead to a new automation that got the same number.
+    const firstId = this.kv("rule_ids_from") ? null : now;
+    const id = this.sql.exec<{ id: number }>(
+      `INSERT INTO rules (id, ${names}, created_at, updated_at) VALUES (?, ${cols.map(() => "?").join(", ")}, ?, ?) RETURNING id`,
+      firstId, ...cols, now, now,
+    ).one().id;
+    if (firstId) this.setKv("rule_ids_from", id);
+    return id;
   }
 
   /**
@@ -1292,8 +1362,10 @@ export class AccountDO extends DurableObject<Env> {
     return r.error.kind === "permanent" ? [] : null;
   }
 
-  async setRuleActive(id: number, active: boolean) {
+  async setRuleActive(id: number, active: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
     this.ready();
+    // A draft that never went live has nothing checked yet: it goes on only through Go live.
+    if (active && this.rule(id)?.published === false) return { ok: false, error: "This is a draft. Open it and press Go live to turn it on." };
     this.sql.exec(`UPDATE rules SET active = ?, updated_at = ? WHERE id = ?`, active ? 1 : 0, Date.now(), id);
     this.rulesCache = null;
     return { ok: true };

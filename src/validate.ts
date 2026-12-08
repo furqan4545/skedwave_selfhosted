@@ -1,5 +1,5 @@
 import { normalize } from "./match";
-import type { Flow, MatchMode, RuleInput } from "./types";
+import type { Flow, MatchMode, RuleDraft, RuleInput } from "./types";
 
 export type FieldErrors = Partial<Record<keyof RuleInput, string>>;
 
@@ -95,4 +95,49 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
       once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
     },
   };
+}
+
+/**
+ * Clean a draft. Nothing is required and nothing is refused: a draft is work in progress.
+ * Lines past the reply limits are kept, so saving a draft never loses what was typed;
+ * Go live says what's over.
+ */
+export function cleanDraft(input: unknown): RuleDraft {
+  const o = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+  const id = text(o.media_id, 64) || null;
+  const media_id = id && /^[0-9A-Za-z_]+$/.test(id) ? id : null;
+  return {
+    name: text(o.name, 80) ?? "",
+    media_id,
+    media_permalink: media_id ? httpsOrNull(text(o.media_permalink, 500)) : null,
+    media_thumb: media_id ? httpsOrNull(text(o.media_thumb, 2000)) : null,
+    media_caption: media_id ? text(o.media_caption, 300) || null : null,
+    match_mode: MATCH.includes(o.match_mode as MatchMode) ? (o.match_mode as MatchMode) : "word",
+    // Room for everything the editor can hold: 20 keywords plus one still being typed, and the
+    // whole reply box (5,000 characters at most).
+    keywords: list(o.keywords, 30, 60),
+    public_replies: list(o.public_replies, 200, 1000),
+    flow: FLOWS.includes(o.flow as Flow) ? (o.flow as Flow) : "direct",
+    opener_text: text(o.opener_text, 640),
+    opener_button: text(o.opener_button, 20),
+    link_text: text(o.link_text, 640) ?? "",
+    link_url: text(o.link_url, 1000) ?? "",
+    link_button: text(o.link_button, 20) ?? "",
+    track_clicks: o.track_clicks === undefined ? true : !!o.track_clicks,
+    once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
+  };
+}
+
+/**
+ * Would this draft, gone live, be the automation that's live now? Compared the way it would be
+ * saved: a keyword list under "any comment" and the opener under "direct" are dropped, and a
+ * post's picture and caption don't count (Instagram's picture links change by themselves).
+ */
+export function sameAsLive(d: RuleDraft, live: RuleDraft): boolean {
+  const shape = (x: RuleDraft) => [
+    x.name, x.media_id, x.match_mode, x.match_mode === "any" ? [] : x.keywords, x.public_replies, x.flow,
+    x.flow === "opener" ? x.opener_text || null : null, x.flow === "opener" ? x.opener_button || null : null,
+    x.link_text, x.link_url, x.link_button, x.track_clicks, x.once_per_user,
+  ];
+  return JSON.stringify(shape(d)) === JSON.stringify(shape(live));
 }

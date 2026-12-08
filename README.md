@@ -10,7 +10,9 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 - Followers and non-followers both get it. Non-followers find it in Message Requests.
 - **Ask first:** the DM shows a button first, and the link arrives when they tap it.
 - Optional public reply under the comment, picked at random from the replies you write.
-- **Reuse:** copy an automation for a new video. The messages, buttons and replies come along. Pick the new post, change the keyword and link, and save. It's on right away.
+- **Reuse:** copy an automation for a new video. The messages, buttons and replies come along. Pick the new post, change the keyword and link, and press **Go live**.
+- **Drafts:** **Save draft** keeps your work without sending anything. Editing a live automation? It keeps answering with the old version until you press **Go live**.
+- **Preview:** a phone shows the comment and the DM the way they look on Instagram. **View on Instagram** opens the post you picked.
 - Once per person (can be turned off per automation), link-open counts, and an Activity log.
 - Slows down or pauses on its own when Meta says so.
 - Your access token stays in your Cloudflare account, encrypted.
@@ -96,7 +98,7 @@ At developers.facebook.com:
 
 - Open `WORKER/admin` and sign in with `ADMIN_PASSWORD`.
 - Paste the token and select **Connect account**. It finds your Instagram account and Page, and turns webhooks on.
-- Select **New automation**, then pick a post (or any post), add keywords, and write the DM and link. The preview shows what people will see.
+- Select **New automation**, then pick a post (or any post), add keywords, and write the DM and link. The preview shows what people will see. Press **Go live** to turn it on, or **Save draft** to finish later.
 - Put `{link}` in the message to show the link as text too: buttons don't show on instagram.com.
 
 ![Setup](docs/screenshots/setup.png)

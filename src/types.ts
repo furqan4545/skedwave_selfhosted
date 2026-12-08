@@ -50,11 +50,18 @@ export interface Rule {
   link_button: string;
   track_clicks: boolean;
   once_per_user: boolean;
+  /** False for an automation saved only as a draft: it has never gone live and can't be turned on until it does. */
+  published?: boolean;
+  /** Edits saved as a draft of a live automation. The live version keeps answering until Go live. */
+  draft?: RuleDraft | null;
   created_at: number;
   updated_at: number;
 }
 
-export type RuleInput = Omit<Rule, "id" | "created_at" | "updated_at" | "media_alt_ids">;
+export type RuleInput = Omit<Rule, "id" | "created_at" | "updated_at" | "media_alt_ids" | "published" | "draft">;
+
+/** What the editor holds while it's a draft: every field cleaned and capped, none required. */
+export type RuleDraft = Omit<RuleInput, "active">;
 
 export type JobStatus = "queued" | "sending" | "sent" | "skipped" | "failed";
 

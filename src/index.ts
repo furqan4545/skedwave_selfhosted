@@ -350,20 +350,27 @@ async function api(req: Request, env: Env, url: URL, owner: string): Promise<Res
       return json(await stub.overview());
     case "GET media":
       return json(await stub.media(url.searchParams.get("refresh") === "1"));
+    // ?draft=1 saves without going live; without it the automation is checked and goes live.
     case "POST rules": {
-      const r = await stub.saveRule(await readJson(req));
+      const body = await readJson(req);
+      const r = url.searchParams.get("draft") === "1" ? await stub.saveDraft(body) : await stub.saveRule(body);
       return json(r, r.ok ? 200 : 422);
     }
     case "PUT rules/:id": {
       if (!Number.isInteger(ruleId)) break;
-      const r = await stub.saveRule(await readJson(req), ruleId);
+      const body = await readJson(req);
+      const r = url.searchParams.get("draft") === "1" ? await stub.saveDraft(body, ruleId) : await stub.saveRule(body, ruleId);
       return json(r, r.ok ? 200 : 422);
     }
+    case "DELETE rules/:id/draft":
+      if (!Number.isInteger(ruleId)) break;
+      return json(await stub.discardDraft(ruleId));
     case "PATCH rules/:id": {
       if (!Number.isInteger(ruleId)) break;
       const body = await readJson(req);
       if (typeof body.active !== "boolean") throw new HttpError(400, "Say whether the automation is on or off.");
-      return json(await stub.setRuleActive(ruleId, body.active));
+      const r = await stub.setRuleActive(ruleId, body.active);
+      return json(r, r.ok ? 200 : 409);
     }
     case "DELETE rules/:id":
       if (!Number.isInteger(ruleId)) break;
