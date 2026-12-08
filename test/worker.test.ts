@@ -1005,3 +1005,93 @@ describe("drafts", () => {
     expect(live.data.errors.public_replies).toMatch(/up to 10/);
   });
 });
+
+describe("follow-up after the link is opened", () => {
+  const ASK = { ...RULE, flow: "opener", opener_text: "Want the guide?", opener_button: "Send it", followup: true, followup_text: "Enjoy! Tell me how it goes." };
+
+  /** Comment, tap, and the link that answers the tap. Returns the link that went out. */
+  async function linkAfterTap(igId: string, g: ReturnType<typeof fakeGraph>, ruleId: number, user = "U1") {
+    await postWebhook(commentHook(igId, { id: `C-${user}`, text: "link", from: user }));
+    await drain(igId);
+    await postWebhook(tapHook(igId, { mid: `P-${user}`, from: user, payload: `open:${ruleId}` }));
+    await drain(igId);
+    const last = g.sends().at(-1)!;
+    expect(last.body.recipient).toEqual({ id: user });
+    return last.body.message.attachment.payload.buttons[0].url as string;
+  }
+
+  it("sends the follow-up once, the first time a person opens their link", async () => {
+    const { g, cookie, ruleId } = await setup("1601", ASK);
+    const url = await linkAfterTap("1601", g, ruleId);
+    expect(url).toMatch(new RegExp(`^${ORIGIN}/l/1601/${ruleId}/[A-Za-z0-9_-]{12}$`));
+    expect(g.sends()).toHaveLength(2);
+
+    // A link-preview bot opening it sends nothing.
+    await SELF.fetch(url, { redirect: "manual", headers: { "user-agent": "facebookexternalhit/1.1" } });
+    await drain("1601");
+    expect(g.sends()).toHaveLength(2);
+
+    const open = () => SELF.fetch(url, { redirect: "manual", headers: { "user-agent": "Mozilla/5.0 Instagram 300.0" } });
+    const res = await open();
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(RULE.link_url);
+    await drain("1601");
+    expect(g.sends()).toHaveLength(3);
+    expect(g.sends()[2].body).toMatchObject({ recipient: { id: "U1" }, message: { text: ASK.followup_text } });
+
+    // Opening it again doesn't send it again.
+    await open();
+    await drain("1601");
+    expect(g.sends()).toHaveLength(3);
+    // The plain counted link, and one with a code nobody has, still just open the link.
+    expect((await SELF.fetch(`${ORIGIN}/l/1601/${ruleId}`, { redirect: "manual" })).status).toBe(302);
+    expect((await SELF.fetch(`${ORIGIN}/l/1601/${ruleId}/AAAAAAAAAAAA`, { redirect: "manual" })).status).toBe(302);
+    await drain("1601");
+    expect(g.sends()).toHaveLength(3);
+
+    const ov = (await api(cookie, "GET", "/accounts/1601/overview")).data;
+    expect(ov.activity.find((a: any) => a.kind === "open")).toMatchObject({ status: "sent", rule: ASK.name, user_id: "U1" });
+    // It's a message in a conversation they opened, so it doesn't use the hourly DM limit.
+    expect(ov.usage.dm_hour).toBe(1);
+    expect(ov.rules[0].stats.clicks).toBe(4);
+  });
+
+  it("sends nothing once the follow-up is turned off or the 24-hour window has closed", async () => {
+    const { g, cookie, ruleId } = await setup("1602", ASK);
+    const first = await linkAfterTap("1602", g, ruleId, "U1");
+    const second = await linkAfterTap("1602", g, ruleId, "U2");
+    expect(first).not.toBe(second);
+    // U2's window closed before they opened it.
+    await runInDurableObject(stubFor("1602"), (_o, state: DurableObjectState) => {
+      state.storage.sql.exec(`UPDATE followups SET window_until = 1 WHERE user_id = 'U2'`);
+    });
+    await SELF.fetch(second, { redirect: "manual" });
+    await drain("1602");
+    expect(g.sends()).toHaveLength(4);
+    // The follow-up is turned off before U1 opens theirs.
+    expect((await api(cookie, "PUT", `/accounts/1602/rules/${ruleId}`, { ...ASK, followup: false })).status).toBe(200);
+    expect((await SELF.fetch(first, { redirect: "manual" })).status).toBe(302);
+    await drain("1602");
+    expect(g.sends()).toHaveLength(4);
+    // With it off, new links are plain counted links again.
+    expect(await linkAfterTap("1602", g, ruleId, "U3")).toBe(`${ORIGIN}/l/1602/${ruleId}`);
+  });
+
+  it("explains when a follow-up can't be sent, and keeps it in drafts", async () => {
+    const { cookie, ruleId } = await setup("1603");
+    const direct = await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}`, { ...ASK, flow: "direct" });
+    expect(direct.status).toBe(422);
+    expect(direct.data.errors.followup).toMatch(/Ask first/);
+    const uncounted = await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}`, { ...ASK, track_clicks: false });
+    expect(uncounted.data.errors.followup).toMatch(/Count link opens/);
+    const empty = await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}`, { ...ASK, followup_text: "  " });
+    expect(empty.data.errors).toEqual({ followup_text: expect.any(String) });
+    // A draft keeps it, whatever else is unfinished, and the text survives the switch being off.
+    expect((await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}?draft=1`, { ...ASK, flow: "direct" })).status).toBe(200);
+    let rule = (await api(cookie, "GET", "/accounts/1603/overview")).data.rules[0];
+    expect(rule.draft).toMatchObject({ followup: true, followup_text: ASK.followup_text });
+    expect((await api(cookie, "PUT", `/accounts/1603/rules/${ruleId}`, { ...ASK, followup: false })).status).toBe(200);
+    rule = (await api(cookie, "GET", "/accounts/1603/overview")).data.rules[0];
+    expect(rule).toMatchObject({ followup: false, followup_text: ASK.followup_text, draft: null });
+  });
+});

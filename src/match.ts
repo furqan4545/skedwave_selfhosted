@@ -1,27 +1,45 @@
 import type { Rule } from "./types";
 
 /**
- * Lowercase, fold accents and full-width forms, and turn everything that is
- * not a letter or digit into single spaces. "LINK!!", "#link" and "Línk 🔥"
- * all become "link".
+ * One emoji, after skin tones and variation selectors are gone: a regional flag (🇵🇰), a
+ * subdivision flag (🏴󠁧󠁢󠁳󠁣󠁴󠁿), or a pictograph with any others joined to it (👩‍💻, ❤‍🔥).
+ */
+const EMOJI = String.raw`\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:‍\p{Extended_Pictographic})*`;
+/** An emoji, kept as a word of its own; or a run of anything else that isn't a letter or digit. */
+const TOKENS = new RegExp(String.raw`(${EMOJI})|(?:(?!${EMOJI})[^\p{L}\p{N}])+`, "gu");
+
+/**
+ * Lowercase, fold accents and full-width forms, and turn everything that is not a letter,
+ * digit or emoji into single spaces. Each emoji becomes a word of its own, the same in
+ * every skin tone and style: "LINK!!", "#link" and "Línk" become "link", "link🔥" becomes
+ * "link 🔥", and "🙌🏽" and "❤️" become "🙌" and "❤".
  */
 export function normalize(text: string): string {
   return text
     .normalize("NFKD")
-    .replace(/\p{M}+/gu, "")
+    .replace(/\p{M}+/gu, "") // accents, and the selector that turns ❤ into ❤️
+    .replace(/\p{Emoji_Modifier}/gu, "") // skin tones
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(TOKENS, (_m, emoji: string | undefined) => (emoji ? ` ${emoji} ` : " "))
+    .replace(/ {2,}/g, " ")
     .trim();
 }
+
+/** A word made of letters or digits, not an emoji. */
+const isWord = (w: string) => /[\p{L}\p{N}]/u.test(w);
 
 /** Does this comment trigger this rule's keywords? */
 export function matchesKeywords(rule: Pick<Rule, "match_mode" | "keywords">, comment: string): boolean {
   if (rule.match_mode === "any") return true;
-  const text = normalize(comment);
-  if (!text) return false;
+  const full = normalize(comment);
+  if (!full) return false;
+  // A keyword without emoji ignores the comment's emoji, so “link 🔥” is exactly “link”.
+  const plain = full.split(" ").filter(isWord).join(" ");
   for (const raw of rule.keywords) {
     const kw = normalize(raw);
     if (!kw) continue;
+    const text = kw.split(" ").every(isWord) ? plain : full;
+    if (!text) continue;
     switch (rule.match_mode) {
       case "exact":
         if (text === kw) return true;

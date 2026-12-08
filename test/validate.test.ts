@@ -14,10 +14,11 @@ describe("validateRule", () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(Object.keys(r.errors).sort()).toEqual(["keywords", "link_button", "link_text", "link_url", "name"]);
   });
-  it("rejects non-http links, emoji-only keywords and catch-all rules on every post", () => {
+  it("rejects non-http links, punctuation-only keywords and catch-all rules on every post", () => {
     const bad = (o: object) => { const r = validateRule({ ...good, ...o }); return r.ok ? {} : r.errors; };
     expect(bad({ link_url: "javascript:alert(1)" })).toHaveProperty("link_url");
-    expect(bad({ keywords: ["🔥"] })).toHaveProperty("keywords");
+    expect(bad({ keywords: ["!!!"] })).toHaveProperty("keywords");
+    expect(bad({ keywords: ["🔥", "2026", "orange 🍊"] })).toEqual({});
     expect(bad({ match_mode: "any" })).toHaveProperty("match_mode");
     expect(bad({ match_mode: "any", media_id: "M1" })).toEqual({});
     expect(bad({ flow: "opener" })).toHaveProperty("opener_text");

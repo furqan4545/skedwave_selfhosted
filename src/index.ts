@@ -237,11 +237,12 @@ async function webhookReceive(req: Request, env: Env): Promise<Response> {
 
 const PREVIEW_BOT = /facebookexternalhit|facebot|meta-externalagent|meta-externalfetcher|whatsapp|bot\b|crawler|spider|preview/i;
 
-async function linkClick(req: Request, env: Env, igId: string, ruleId: number, n: string): Promise<Response> {
+/** `code`: the person's own copy of the link, which can bring their follow-up. Without one it's a plain counted link. */
+async function linkClick(req: Request, env: Env, igId: string, ruleId: number, code: string | null, n: string): Promise<Response> {
   const notFound = () => html(messagePage(n, "This link has expired", "The automation that sent it was removed."), n, 404);
   // Only an Instagram account id, never a linked Page id, names an account object.
   if ((await resolve(env, [igId]))[igId] !== igId) return notFound();
-  const to = await account(env, igId).click(ruleId, !PREVIEW_BOT.test(req.headers.get("user-agent") ?? ""));
+  const to = await account(env, igId).click(ruleId, !PREVIEW_BOT.test(req.headers.get("user-agent") ?? ""), code);
   if (!to || !isHttpUrl(to)) return notFound();
   return new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
 }
@@ -410,8 +411,8 @@ export default {
         return new Response("Method not allowed", { status: 405 });
       }
 
-      const link = /^\/l\/([0-9]{1,40})\/([0-9]{1,16})$/.exec(path);
-      if (link && req.method === "GET") return linkClick(req, env, link[1], Number(link[2]), n);
+      const link = /^\/l\/([0-9]{1,40})\/([0-9]{1,16})(?:\/([A-Za-z0-9_-]{12}))?$/.exec(path);
+      if (link && req.method === "GET") return linkClick(req, env, link[1], Number(link[2]), link[3] ?? null, n);
 
       if (path === "/privacy") return html(privacyPage(n, env), n);
       if (path === "/data-deletion") return html(deletionPage(n, env), n);

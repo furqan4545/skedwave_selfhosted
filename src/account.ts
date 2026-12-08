@@ -113,6 +113,28 @@ const MIGRATIONS: string[][] = [
     `ALTER TABLE rules ADD COLUMN draft TEXT`,
     `ALTER TABLE rules ADD COLUMN published INTEGER NOT NULL DEFAULT 1`,
   ],
+  [
+    // One more message the first time someone opens the link (Ask first only, inside the
+    // conversation their tap opened). Their link carries a code that says who opened it.
+    `ALTER TABLE rules ADD COLUMN followup INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE rules ADD COLUMN followup_text TEXT`,
+    // The code that went out with a tap's link, so a retry sends the same one.
+    `ALTER TABLE taps ADD COLUMN link_code TEXT`,
+    // One row per link that went out with a code. "waiting" until it's opened (next_at is
+    // when the 24h window closes), then a send queue like taps.
+    `CREATE TABLE followups (
+      code TEXT PRIMARY KEY,
+      rule_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+      status TEXT NOT NULL, detail TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL,
+      window_until INTEGER NOT NULL,
+      opened_at INTEGER,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX followups_due ON followups(status, next_at)`,
+    `CREATE INDEX followups_opened ON followups(opened_at) WHERE opened_at IS NOT NULL`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -123,7 +145,7 @@ interface RuleRow extends Record<string, SqlStorageValue> {
   media_caption: string | null; media_alt_ids: string; match_mode: string; keywords: string; public_replies: string; flow: string;
   opener_text: string | null; opener_button: string | null; link_text: string; link_url: string; link_button: string;
   track_clicks: number; once_per_user: number; created_at: number; updated_at: number; live_url: string | null;
-  draft: string | null; published: number;
+  draft: string | null; published: number; followup: number; followup_text: string | null;
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
@@ -134,8 +156,17 @@ interface EventRow extends Record<string, SqlStorageValue> {
 
 interface TapRow extends Record<string, SqlStorageValue> {
   mid: string; rule_id: number; user_id: string; status: string; detail: string | null; attempts: number;
-  next_at: number; created_at: number; updated_at: number; fallback: number;
+  next_at: number; created_at: number; updated_at: number; fallback: number; link_code: string | null;
 }
+
+interface FollowupRow extends Record<string, SqlStorageValue> {
+  code: string; rule_id: number; user_id: string; status: string; detail: string | null; attempts: number;
+  next_at: number; window_until: number; opened_at: number | null; created_at: number; updated_at: number;
+}
+
+/** The send queues, and the column that names a row in each. */
+const QUEUE_KEY = { events: "comment_id", taps: "mid", followups: "code" } as const;
+type Queue = keyof typeof QUEUE_KEY;
 
 export interface MediaList {
   items: { id: string; caption: string; type: string | null; thumb: string | null; permalink: string | null; timestamp: string | null; children?: string[] }[];
@@ -184,6 +215,7 @@ function toRule(r: RuleRow): Rule {
     flow: r.flow as Rule["flow"],
     track_clicks: !!r.track_clicks,
     once_per_user: !!r.once_per_user,
+    followup: !!r.followup,
   };
 }
 
@@ -411,12 +443,14 @@ export class AccountDO extends DurableObject<Env> {
    * wait for room in the hourly limit.
    */
   private nextRun(now: number): number | null {
-    const min = (table: "events" | "taps") =>
+    const min = (table: Queue) =>
       this.sql.exec<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM ${table} WHERE status = 'queued'`).one().t;
     const tap = min("taps");
+    const followup = min("followups");
     const ev = min("events");
     const times: number[] = [];
     if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil()));
+    if (followup !== null) times.push(Math.max(followup, now, this.pausedUntil()));
     if (ev !== null) times.push(Math.max(ev, this.earliestSend(now)));
     return times.length ? Math.min(...times) : null;
   }
@@ -438,6 +472,7 @@ export class AccountDO extends DurableObject<Env> {
   private async release(now: number) {
     this.sql.exec(`UPDATE events SET next_at = ? WHERE status = 'queued' AND next_at > ?`, now, now);
     this.sql.exec(`UPDATE taps SET next_at = ? WHERE status = 'queued' AND next_at > ?`, now, now);
+    this.sql.exec(`UPDATE followups SET next_at = ? WHERE status = 'queued' AND next_at > ?`, now, now);
     await this.wake(now);
   }
 
@@ -651,8 +686,8 @@ export class AccountDO extends DurableObject<Env> {
 
   /* =================================================================== send */
 
-  private finish(table: "events" | "taps", id: string, status: "sent" | "skipped" | "failed" | "queued", detail: string | null, nextAt?: number) {
-    const key = table === "events" ? "comment_id" : "mid";
+  private finish(table: Queue, id: string, status: "sent" | "skipped" | "failed" | "queued", detail: string | null, nextAt?: number) {
+    const key = QUEUE_KEY[table];
     this.sql.exec(
       `UPDATE ${table} SET status = ?, detail = ?, next_at = COALESCE(?, next_at), updated_at = ? WHERE ${key} = ?`,
       status, detail, nextAt ?? null, Date.now(), id,
@@ -705,13 +740,14 @@ export class AccountDO extends DurableObject<Env> {
     return next;
   }
 
-  private linkFor(rule: Rule): string {
+  /** `code` (for a follow-up) says whose link it is, so opening it can bring their follow-up. */
+  private linkFor(rule: Rule, code: string | null = null): string {
     const base = this.kv("public_url");
-    return rule.track_clicks && base ? `${base}/l/${this.kv("ig_id")}/${rule.id}` : rule.link_url;
+    return rule.track_clicks && base ? `${base}/l/${this.kv("ig_id")}/${rule.id}${code ? `/${code}` : ""}` : rule.link_url;
   }
 
-  private linkMessage(rule: Rule): { primary: OutMessage; fallback: OutMessage } {
-    const url = this.linkFor(rule);
+  private linkMessage(rule: Rule, code: string | null = null): { primary: OutMessage; fallback: OutMessage } {
+    const url = this.linkFor(rule, code);
     // {link} in the message shows the link in the text too: buttons don't show on instagram.com.
     const text = withLink(rule.link_text, url);
     // Instagram counts the 1000-character limit in UTF-8 bytes. Shorten the text, never the link.
@@ -791,8 +827,8 @@ export class AccountDO extends DurableObject<Env> {
    * What to do when Meta says no. Returns "stop" when the whole account should stop
    * sending for now (the job goes back in the queue), "next" otherwise.
    */
-  private onFailure(table: "events" | "taps", id: string, attempts: number, ruleId: number, e: GraphError, maxUnknown: number): "stop" | "next" {
-    const key = table === "events" ? "comment_id" : "mid";
+  private onFailure(table: Queue, id: string, attempts: number, ruleId: number, e: GraphError, maxUnknown: number): "stop" | "next" {
+    const key = QUEUE_KEY[table];
     const requeue = (at: number, why: string) =>
       this.sql.exec(
         `UPDATE ${table} SET status = 'queued', attempts = MAX(attempts - 1, 0), next_at = ?, detail = ?, updated_at = ? WHERE ${key} = ?`,
@@ -843,7 +879,7 @@ export class AccountDO extends DurableObject<Env> {
         return "next";
       }
       case "window":
-        fail("Too late: Meta only allows a reply within 7 days of the comment.");
+        fail(table === "events" ? "Too late: Meta only allows a reply within 7 days of the comment." : "Too late: Instagram allows messages only within 24 hours of their tap.");
         return "next";
       case "permission": {
         fail(`Meta refused for missing permission (code ${code}): ${e.message}`);
@@ -973,11 +1009,56 @@ export class AccountDO extends DurableObject<Env> {
 
     // A normal message can be duplicated by a retry, so only one retry here. It goes into a
     // conversation the person opened by tapping, so Meta's hourly limit on first DMs doesn't apply.
-    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule), "msg", tap.fallback === 1);
+    const code = this.followupCode(rule, tap);
+    const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { id: tap.user_id }, this.linkMessage(rule, code), "msg", tap.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE taps SET fallback = 1 WHERE mid = ?`, tap.mid);
     if (!r.ok) return this.onFailure("taps", tap.mid, tap.attempts + 1, rule.id, r.error, 2);
     this.finish("taps", tap.mid, "sent", usedFallback ? "Sent as plain text (Meta refused the button)." : null);
     this.linkWentOut(rule);
+    this.setKv("backoff_ms", null);
+    return "next";
+  }
+
+  /**
+   * With a follow-up on, the link that answers a tap carries a code of its own, so opening it
+   * says who opened it. The code is stored on the tap, so a retry sends the same link. The
+   * follow-up can go out until the 24h window from the tap closes. Null: a plain link.
+   */
+  private followupCode(rule: Rule, tap: TapRow): string | null {
+    if (!rule.followup || !rule.followup_text || !rule.track_clicks || !this.kv("public_url")) return null;
+    if (tap.link_code) return tap.link_code;
+    const code = newCode();
+    const now = Date.now();
+    const until = tap.created_at + TAP_MAX_AGE;
+    this.sql.exec(`UPDATE taps SET link_code = ? WHERE mid = ?`, code, tap.mid);
+    this.sql.exec(
+      `INSERT INTO followups (code, rule_id, user_id, status, next_at, window_until, created_at, updated_at) VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?)`,
+      code, rule.id, tap.user_id, until, until, now, now,
+    );
+    return code;
+  }
+
+  /** The follow-up, after they opened the link. A normal message in the conversation their tap opened. */
+  private async deliverFollowup(f: FollowupRow, c: GraphCreds): Promise<"stop" | "next"> {
+    const rule = this.rule(f.rule_id);
+    if (!rule || !rule.active || !rule.followup || !rule.followup_text) {
+      this.finish("followups", f.code, "skipped", !rule ? "Automation was deleted." : !rule.active ? "Automation was turned off." : "The follow-up was turned off.");
+      return "next";
+    }
+    const now = Date.now();
+    if (f.window_until < now) {
+      this.finish("followups", f.code, "failed", "Too late: Instagram allows messages only within 24 hours of their tap.");
+      return "next";
+    }
+    const claimed = this.sql.exec(
+      `UPDATE followups SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE code = ? AND status = 'queued'`,
+      now, f.code,
+    ).rowsWritten > 0;
+    if (!claimed) return "next";
+    // Like the tap's link, a retry could send it twice, so it's retried once at most.
+    const r = await this.send(c, { id: f.user_id }, { text: truncateUtf8(rule.followup_text, 1000) }, "msg");
+    if (!r.ok) return this.onFailure("followups", f.code, f.attempts + 1, rule.id, r.error, 2);
+    this.finish("followups", f.code, "sent", null);
     this.setKv("backoff_ms", null);
     return "next";
   }
@@ -1019,7 +1100,7 @@ export class AccountDO extends DurableObject<Env> {
     return "next";
   }
 
-  /** Drain the queue: taps first (outside the hourly limit), then as many comments as the hourly budget allows, in due order. */
+  /** Drain the queue: taps and follow-ups first (outside the hourly limit), then as many comments as the hourly budget allows, in due order. */
   async alarm() {
     this.ready();
     const c = await this.creds();
@@ -1034,9 +1115,10 @@ export class AccountDO extends DurableObject<Env> {
       const t = Date.now();
       // Each pick reads one row from the (status, next_at) index.
       const tap = this.sql.exec<TapRow>(`SELECT * FROM taps WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
-      const ev = tap || !this.dmRoom(t) ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
-      if (!tap && !ev) break;
-      const outcome = tap ? await this.deliverTap(tap, c) : await this.deliverComment(ev!, c);
+      const fu = tap ? undefined : this.sql.exec<FollowupRow>(`SELECT * FROM followups WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      const ev = tap || fu || !this.dmRoom(t) ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      if (!tap && !fu && !ev) break;
+      const outcome = tap ? await this.deliverTap(tap, c) : fu ? await this.deliverFollowup(fu, c) : await this.deliverComment(ev!, c);
       // A pause set anywhere (here, or by a health check meanwhile) ends the run at once.
       if (outcome === "stop" || this.pausedUntil() > Date.now()) break;
     }
@@ -1059,13 +1141,15 @@ export class AccountDO extends DurableObject<Env> {
     if (!this.kv("ig_id")) return;
     const now = Date.now();
     // Rows left in "sending" were interrupted mid-call: the outcome is unknown. Put them back.
-    for (const table of ["events", "taps"] as const) {
+    for (const table of ["events", "taps", "followups"] as const) {
       this.sql.exec(
         `UPDATE ${table} SET status = 'queued', next_at = ?, detail = 'Retrying: the last try was interrupted.', updated_at = ? WHERE status = 'sending' AND updated_at < ?`,
         now, now, now - STUCK_AFTER,
       );
     }
-    const waiting = this.sql.exec(`SELECT 1 FROM events WHERE status = 'queued' UNION ALL SELECT 1 FROM taps WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
+    const waiting = this.sql.exec(
+      `SELECT 1 FROM events WHERE status = 'queued' UNION ALL SELECT 1 FROM taps WHERE status = 'queued' UNION ALL SELECT 1 FROM followups WHERE status = 'queued' LIMIT 1`,
+    ).toArray().length > 0;
     if (waiting) await this.wake(now);
 
     if (now - this.num("last_daily_at") > 23.5 * HOUR) {
@@ -1139,6 +1223,14 @@ export class AccountDO extends DurableObject<Env> {
       `UPDATE taps SET status = 'failed', detail = 'Expired: the 24-hour reply window closed.', updated_at = ? WHERE status = 'queued' AND created_at < ?`,
       now, now - TAP_MAX_AGE,
     );
+    this.sql.exec(
+      `UPDATE followups SET status = 'failed', detail = 'Too late: Instagram allows messages only within 24 hours of their tap.', updated_at = ? WHERE status = 'queued' AND window_until < ?`,
+      now, now,
+    );
+    // A link nobody opened before the window closed can't bring a follow-up any more. The
+    // link itself keeps working: an unknown code just opens it.
+    this.sql.exec(`DELETE FROM followups WHERE status = 'waiting' AND next_at < ?`, now);
+    this.sql.exec(`DELETE FROM followups WHERE created_at < ? AND status IN ('sent','skipped','failed')`, now - 30 * DAY);
     this.sql.exec(`DELETE FROM sends WHERE created_at < ?`, now - 2 * DAY);
     this.sql.exec(`DELETE FROM events WHERE created_at < ? AND status IN ('sent','skipped','failed')`, now - 90 * DAY);
     this.sql.exec(`DELETE FROM taps WHERE created_at < ? AND status IN ('sent','skipped','failed')`, now - 30 * DAY);
@@ -1161,13 +1253,16 @@ export class AccountDO extends DurableObject<Env> {
     const queued = Math.min(
       QUEUE_COUNT_CAP,
       this.sql.exec<{ n: number }>(
-        `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE status IN ('queued','sending') LIMIT ?)) + (SELECT COUNT(*) FROM (SELECT 1 FROM taps WHERE status IN ('queued','sending') LIMIT ?)) AS n`,
-        QUEUE_COUNT_CAP, QUEUE_COUNT_CAP,
+        `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE status IN ('queued','sending') LIMIT ?))
+              + (SELECT COUNT(*) FROM (SELECT 1 FROM taps WHERE status IN ('queued','sending') LIMIT ?))
+              + (SELECT COUNT(*) FROM (SELECT 1 FROM followups WHERE status IN ('queued','sending') LIMIT ?)) AS n`,
+        QUEUE_COUNT_CAP, QUEUE_COUNT_CAP, QUEUE_COUNT_CAP,
       ).one().n,
     );
     const ruleName = new Map(this.rules().map((r) => [r.id, r.name]));
     const events = this.sql.exec<EventRow>(`SELECT * FROM events ORDER BY created_at DESC LIMIT 40`).toArray();
     const taps = this.sql.exec<TapRow>(`SELECT * FROM taps ORDER BY created_at DESC LIMIT 20`).toArray();
+    const opens = this.sql.exec<FollowupRow>(`SELECT * FROM followups WHERE opened_at IS NOT NULL ORDER BY opened_at DESC LIMIT 20`).toArray();
     const activity = [
       ...events.map((e) => ({
         kind: "comment" as const, id: e.comment_id, at: e.created_at, updated_at: e.updated_at, username: e.username, user_id: e.user_id,
@@ -1176,6 +1271,10 @@ export class AccountDO extends DurableObject<Env> {
       ...taps.map((t) => ({
         kind: "tap" as const, id: t.mid, at: t.created_at, updated_at: t.updated_at, username: null, user_id: t.user_id,
         text: null, rule: ruleName.get(t.rule_id) ?? null, status: t.status, detail: t.detail, public_status: null,
+      })),
+      ...opens.map((f) => ({
+        kind: "open" as const, id: f.code, at: f.opened_at!, updated_at: f.updated_at, username: null, user_id: f.user_id,
+        text: null, rule: ruleName.get(f.rule_id) ?? null, status: f.status, detail: f.detail, public_status: null,
       })),
     ].sort((a, b) => b.at - a.at).slice(0, 50);
 
@@ -1267,10 +1366,10 @@ export class AccountDO extends DurableObject<Env> {
     const cols = [
       r.name, r.active ? 1 : 0, r.media_id, r.media_permalink, r.media_thumb, r.media_caption, JSON.stringify(altIds), r.match_mode,
       JSON.stringify(r.keywords), JSON.stringify(r.public_replies), r.flow, r.opener_text, r.opener_button,
-      r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0,
+      r.link_text, r.link_url, r.link_button, r.track_clicks ? 1 : 0, r.once_per_user ? 1 : 0, r.followup ? 1 : 0, r.followup_text,
     ];
     // Going live publishes the automation and replaces any draft it had.
-    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, published, draft`;
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, media_alt_ids, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, published, draft`;
     cols.push(1, null);
     let ruleId: number;
     if (id) {
@@ -1302,11 +1401,11 @@ export class AccountDO extends DurableObject<Env> {
         return { ok: true, id, unchanged };
       }
     }
-    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, published, draft`;
+    const names = `name, active, media_id, media_permalink, media_thumb, media_caption, match_mode, keywords, public_replies, flow, opener_text, opener_button, link_text, link_url, link_button, track_clicks, once_per_user, followup, followup_text, published, draft`;
     const cols = [
       d.name, 0, d.media_id, d.media_permalink, d.media_thumb, d.media_caption, d.match_mode, JSON.stringify(d.keywords),
       JSON.stringify(d.public_replies), d.flow, d.opener_text, d.opener_button, d.link_text, d.link_url, d.link_button,
-      d.track_clicks ? 1 : 0, d.once_per_user ? 1 : 0, 0, null,
+      d.track_clicks ? 1 : 0, d.once_per_user ? 1 : 0, d.followup ? 1 : 0, d.followup_text, 0, null,
     ];
     const ruleId = id ? (this.updateRule(names, cols, now, id, "published = 0") ? id : 0) : this.insertRule(names, cols, now);
     if (!ruleId) return { ok: false, errors: { name: "This automation no longer exists." } };
@@ -1379,6 +1478,8 @@ export class AccountDO extends DurableObject<Env> {
     this.sql.exec(`DELETE FROM served WHERE rule_id = ?`, id);
     this.sql.exec(`UPDATE events SET status = 'skipped', detail = 'Automation was deleted.', updated_at = ? WHERE rule_id = ? AND status = 'queued'`, now, id);
     this.sql.exec(`UPDATE taps SET status = 'skipped', detail = 'Automation was deleted.', updated_at = ? WHERE rule_id = ? AND status = 'queued'`, now, id);
+    this.sql.exec(`UPDATE followups SET status = 'skipped', detail = 'Automation was deleted.', updated_at = ? WHERE rule_id = ? AND status = 'queued'`, now, id);
+    this.sql.exec(`DELETE FROM followups WHERE rule_id = ? AND status = 'waiting'`, id);
     this.rulesCache = null;
     return { ok: true };
   }
@@ -1432,14 +1533,31 @@ export class AccountDO extends DurableObject<Env> {
    * A tracked link was opened. Returns the URL that actually went out in a DM, so guessing
    * ids reveals nothing that hasn't been sent already (not an edited link that isn't out
    * yet, nor one from an automation that never sent). Link-preview bots aren't counted.
+   * `code` names whose link it was: the first time a person opens it, their follow-up is queued.
    */
-  async click(ruleId: number, count = true): Promise<string | null> {
+  async click(ruleId: number, count = true, code: string | null = null): Promise<string | null> {
     this.ready();
     const url = this.sql.exec<{ live_url: string | null }>(`SELECT live_url FROM rules WHERE id = ?`, ruleId).toArray()[0]?.live_url ?? null;
     if (!url) return null;
-    if (count) this.bump(ruleId, "clicks");
+    if (!count) return url;
+    this.bump(ruleId, "clicks");
+    const rule = code ? this.rule(ruleId) : undefined;
+    if (rule && rule.active && rule.followup && rule.followup_text) {
+      const now = Date.now();
+      const opened = this.sql.exec(
+        `UPDATE followups SET status = 'queued', next_at = ?, opened_at = ?, updated_at = ? WHERE code = ? AND rule_id = ? AND status = 'waiting' AND window_until > ?`,
+        now, now, now, code, ruleId, now,
+      ).rowsWritten > 0;
+      if (opened) await this.wake(now);
+    }
     return url;
   }
+}
+
+/** A random code for a follow-up link: 72 bits, URL-safe, 12 characters. */
+function newCode(): string {
+  const b = crypto.getRandomValues(new Uint8Array(9));
+  return btoa(String.fromCharCode(...b)).replaceAll("+", "-").replaceAll("/", "_");
 }
 
 /** The rules as if none were pinned to a post: "would the words match anywhere?" */

@@ -37,7 +37,7 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
   const match_mode = MATCH.includes(o.match_mode as MatchMode) ? (o.match_mode as MatchMode) : "word";
   const keywords = list(o.keywords, 20, 60);
   if (match_mode !== "any" && keywords.length === 0) errors.keywords = "Add at least one keyword, like LINK.";
-  else if (match_mode !== "any" && keywords.some((k) => !normalize(k))) errors.keywords = "Use letters or numbers in each keyword. Emoji or symbols alone can't be matched.";
+  else if (match_mode !== "any" && keywords.some((k) => !normalize(k))) errors.keywords = "Use letters, numbers or emoji in each keyword. Punctuation alone can't be matched.";
 
   const flow = FLOWS.includes(o.flow as Flow) ? (o.flow as Flow) : "direct";
   const link_text = text(o.link_text, 640) ?? "";
@@ -50,8 +50,9 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
   const link_button = text(o.link_button, 20) ?? "";
   if (!link_button) errors.link_button = "Name the button, up to 20 characters.";
   const track_clicks = o.track_clicks === undefined ? true : !!o.track_clicks;
-  // {link} becomes the link. A counted link is a short address on this app; allow 100 characters for it.
-  if (link_text && !errors.link_url && link_text.replaceAll("{link}", () => (track_clicks ? "x".repeat(100) : link_url)).length > 640) {
+  // {link} becomes the link. A counted link is a short address on this app (a little longer
+  // with a follow-up, which needs to know who opened it); allow 120 characters for it.
+  if (link_text && !errors.link_url && link_text.replaceAll("{link}", () => (track_clicks ? "x".repeat(120) : link_url)).length > 640) {
     errors.link_text = "With the link filled in, this message is longer than Instagram allows (640 characters). Shorten it.";
   }
 
@@ -60,6 +61,17 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
   if (flow === "opener") {
     if (!opener_text) errors.opener_text = "Write the first message people get.";
     if (!opener_button) errors.opener_button = "Name the button, up to 20 characters.";
+  }
+
+  // One more message the first time they open the link. Instagram allows it only inside the
+  // conversation they opened by tapping, and the app only knows of the open through a counted link.
+  const followup = !!o.followup;
+  const followup_text = text(o.followup_text, 1000) || null;
+  if (followup) {
+    if (flow !== "opener") errors.followup = "Works only with Ask first: Instagram lets you message someone again only after they tap a button.";
+    else if (!track_clicks) errors.followup = "Turn on Count link opens: that's how Skedwave knows they opened the link.";
+    if (!followup_text) errors.followup_text = "Write the message they get after opening the link.";
+    else if (utf8.encode(followup_text).length > 1000) errors.followup_text = "This is longer than Instagram allows. Shorten it a little (emoji count as several characters).";
   }
 
   // Say so instead of quietly dropping replies past the limits.
@@ -93,6 +105,8 @@ export function validateRule(input: unknown): { ok: true; rule: RuleInput } | { 
       link_button,
       track_clicks,
       once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
+      followup,
+      followup_text,
     },
   };
 }
@@ -125,6 +139,8 @@ export function cleanDraft(input: unknown): RuleDraft {
     link_button: text(o.link_button, 20) ?? "",
     track_clicks: o.track_clicks === undefined ? true : !!o.track_clicks,
     once_per_user: o.once_per_user === undefined ? true : !!o.once_per_user,
+    followup: !!o.followup,
+    followup_text: text(o.followup_text, 1000) || null,
   };
 }
 
@@ -137,7 +153,7 @@ export function sameAsLive(d: RuleDraft, live: RuleDraft): boolean {
   const shape = (x: RuleDraft) => [
     x.name, x.media_id, x.match_mode, x.match_mode === "any" ? [] : x.keywords, x.public_replies, x.flow,
     x.flow === "opener" ? x.opener_text || null : null, x.flow === "opener" ? x.opener_button || null : null,
-    x.link_text, x.link_url, x.link_button, x.track_clicks, x.once_per_user,
+    x.link_text, x.link_url, x.link_button, x.track_clicks, x.once_per_user, x.followup, x.followup_text || null,
   ];
   return JSON.stringify(shape(d)) === JSON.stringify(shape(live));
 }

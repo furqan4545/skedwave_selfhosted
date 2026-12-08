@@ -50,6 +50,9 @@ export interface Rule {
   link_button: string;
   track_clicks: boolean;
   once_per_user: boolean;
+  /** flow=opener with track_clicks: one more message the first time they open the link. */
+  followup: boolean;
+  followup_text: string | null; // kept while the switch is off, so turning it back on loses nothing
   /** False for an automation saved only as a draft: it has never gone live and can't be turned on until it does. */
   published?: boolean;
   /** Edits saved as a draft of a live automation. The live version keeps answering until Go live. */

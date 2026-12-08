@@ -6,9 +6,10 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 
 ## What it does
 
-- Someone comments a keyword (say `LINK`) on a post or Reel, and gets a DM with your message and a link button.
+- Someone comments a keyword (say `LINK`) on a post or Reel, and gets a DM with your message and a link button. Keywords can be words, numbers or emoji (🙌 also matches 🙌🏽).
 - Followers and non-followers both get it. Non-followers find it in Message Requests.
 - **Ask first:** the DM shows a button first, and the link arrives when they tap it.
+- **Follow-up:** with Ask first, you can send one more message (say "Enjoy!") the first time someone opens the link.
 - Optional public reply under the comment, picked at random from the replies you write.
 - **Reuse:** copy an automation for a new video. The messages, buttons and replies come along. Pick the new post, change the keyword and link, and press **Go live**.
 - **Drafts:** **Save draft** keeps your work without sending anything. Editing a live automation? It keeps answering with the old version until you press **Go live**.
@@ -27,7 +28,8 @@ Free Instagram comment-to-DM automation that you host yourself. Someone comments
 - **DMs:** 750 first DMs an hour per Instagram account, Meta's limit for replies to comments ([Meta docs](https://developers.facebook.com/docs/messenger-platform/overview/rate-limiting)). It's shared by all your posts and automations. Anything past that waits in a queue and goes out as room frees up. Lower it with `DM_PER_HOUR`.
 - **Ask first:** the link after a tap doesn't count toward the 750 and doesn't wait behind queued comments. It goes into a conversation the person opened, which Meta limits per second, not per hour.
 - **Public replies:** 15 an hour and 100 a day per account, so the account doesn't get flagged.
-- **Meta's rules:** one DM per comment, within 7 days of the comment (the app stops trying at 6.5 days). Ask first: the link must go out within 24 hours of the tap (the app stops at 23 hours).
+- **Meta's rules:** one DM per comment, within 7 days of the comment (the app stops trying at 6.5 days). Ask first: the link must go out within 24 hours of the tap (the app stops at 23 hours). The follow-up too: someone who opens the link a day or more after tapping doesn't get it.
+- **Follow-up:** works only with Ask first and **Count link opens** on. Instagram allows more messages only after the person taps a button, and the counted link is how the app knows they opened it.
 - **Cloudflare free plan:** about 4,000 answered comments a day, or about 2,400 with Ask first, shared by all your accounts. It resets daily.
 - **Cloudflare Workers Paid ($5 a month):** 50 million rows written a month are included, about 2 million answered comments. Use it if you post a lot.
 

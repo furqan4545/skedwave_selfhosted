@@ -118,6 +118,10 @@ input.switch:checked::before { transform: translateX(1.25rem); }
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; }
 .switch-row + .switch-row { border-top: 1px solid var(--separator); margin-top: 0.5rem; padding-top: 0.5rem; }
 .switch-row label { margin: 0; cursor: pointer; }
+input.switch:disabled { opacity: 0.4; cursor: default; }
+.switch-row:has(input.switch:disabled) label { cursor: default; }
+.followup { border-top: 1px solid var(--separator); padding-top: 1rem; }
+.followup-fields { margin-top: 0.75rem; }
 .switch-row .help { margin-top: 0.125rem; font-weight: 400; }
 
 /* ---------- lists, status */
@@ -206,7 +210,10 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .chip-input { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; min-height: 2.75rem; padding: 0.3125rem 0.5rem; border: 1px solid var(--field-border); border-radius: var(--radius-sm); background: var(--card); cursor: text; }
 .chip-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .chip-input input { flex: 1; min-width: 9rem; min-height: 2rem; border: 0; padding: 0 0.25rem; background: transparent; font: inherit; color: var(--label); outline: none; }
-.chip-input .chip button { display: grid; place-items: center; width: 1.75rem; height: 1.75rem; margin-right: -0.5rem; border: 0; border-radius: 50%; background: transparent; color: var(--secondary); cursor: pointer; font-size: 0.875rem; }
+/* In the field the chips sit on the text's line: same height as the input, no list margin above. */
+.chip-input .chips { margin-top: 0; gap: 0.375rem; }
+.chip-input .chip { min-height: 2rem; padding: 0 0.125rem 0 0.75rem; gap: 0; font-size: 0.9375rem; line-height: 1.2; }
+.chip-input .chip button { display: grid; place-items: center; width: 1.75rem; height: 1.75rem; border: 0; border-radius: 50%; background: transparent; color: var(--secondary); cursor: pointer; font-size: 0.75rem; }
 .chip-input .chip button:hover { color: var(--label); }
 
 .media-tools { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.75rem; }
@@ -305,6 +312,7 @@ legend { font-size: 1.0625rem; font-weight: 650; padding: 0; margin-bottom: 0.62
 .ig-card-btn { padding: 0.5625rem 0.875rem; border-top: 1px solid var(--ig-line); text-align: center; font-weight: 600; color: var(--ig-link); overflow-wrap: anywhere; }
 .ig-me { max-width: 78%; border-radius: 1.375rem; padding: 0.5625rem 0.875rem; background: var(--ig-me); color: #fff; overflow-wrap: anywhere; }
 .pv-empty { color: var(--ig-hint); font-style: italic; }
+.ig-note { align-self: center; color: var(--ig-sub); font-size: 0.75rem; font-weight: 600; margin: 0.75rem 0 0.375rem; }
 @media (forced-colors: active) { .phone, .phone-screen, .ig-card, .ig-me, .ig-composer { border: 1px solid CanvasText; } }
 
 /* ---------- picked post: say which one, and open it on Instagram */
@@ -587,6 +595,19 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
               <label for="f-link_url">Link</label>
               <input id="f-link_url" type="url" inputmode="url" maxlength="1000" placeholder="https://" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err-link_url">
               <p class="error-text" id="err-link_url" hidden></p>
+            </div>
+            <div class="followup">
+              <div class="switch-row">
+                <div><label for="f-followup">Message after they open the link</label><p class="help" id="help-followup"></p></div>
+                <input id="f-followup" type="checkbox" role="switch" class="switch" aria-describedby="help-followup err-followup">
+              </div>
+              <p class="error-text" id="err-followup" hidden></p>
+              <div class="followup-fields" id="followup-fields" hidden>
+                <div class="label-row"><label for="f-followup_text">Follow-up message</label><span class="counter" data-for="f-followup_text"></span></div>
+                <textarea id="f-followup_text" maxlength="1000" placeholder="Enjoy! Tell me how it goes." aria-describedby="followup-text-help err-followup_text"></textarea>
+                <p class="help" id="followup-text-help">Sent once, the first time they open the link, if that's within a day of their tap.</p>
+                <p class="error-text" id="err-followup_text" hidden></p>
+              </div>
             </div>
           </div>
         </fieldset>
@@ -1171,7 +1192,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
             h("div", { class: "rule-title" }, h("h3", {}, name),
               draftOnly ? h("span", { class: "status" }, "Draft") : r.active ? null : h("span", { class: "status" }, "Off"),
               !draftOnly && r.draft ? h("span", { class: "status warn" }, "Draft not live") : null),
-            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "",
+            h("p", { class: "small muted" }, r.media_id ? (r.media_caption ? truncate(r.media_caption, 70) : "One post") : "Any post", r.flow === "opener" ? " · Asks first" : "", r.flow === "opener" && r.followup ? " · Sends a follow-up" : "",
               post ? [" · ", h("a", { class: "post-link", href: post, target: "_blank", rel: "noopener noreferrer", "aria-label": `View on Instagram, the post for “${truncate(name, 40)}” (opens in a new tab)` }, "View on Instagram", icon("external"))] : null),
             h("div", { class: "chips" }, words),
             h("p", { class: "stats" }, stats.join(" · ")),
@@ -1213,9 +1234,9 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       const canRetry = a.kind === "comment" && a.status === "failed" && Date.now() - a.at < 6.5 * 86400_000;
       return h("li", { class: "act" },
         h("div", {},
-          h("p", {}, h("span", { class: "act-who" }, a.kind === "tap" ? "Button tap" : a.username ? "@" + a.username : "Someone"), " ", when(a.at)),
+          h("p", {}, h("span", { class: "act-who" }, a.kind === "tap" ? "Button tap" : a.kind === "open" ? "Link opened" : a.username ? "@" + a.username : "Someone"), " ", when(a.at)),
           a.text ? h("p", { class: "act-text" }, `“${a.text}”`) : null,
-          h("p", { class: "small muted" }, a.rule ? (a.kind === "tap" ? `Asked for the link from “${a.rule}”` : `Matched “${a.rule}”`) : "Its automation was deleted."),
+          h("p", { class: "small muted" }, a.rule ? (a.kind === "tap" ? `Asked for the link from “${a.rule}”` : a.kind === "open" ? `Follow-up from “${a.rule}”` : `Matched “${a.rule}”`) : "Its automation was deleted."),
           a.detail ? h("p", { class: "small muted" }, a.detail) : null,
           a.public_status ? h("p", { class: "small muted" }, publicLine(a.public_status)) : null,
         ),
@@ -1346,14 +1367,14 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
 
   /* ------------------------------------------------------------- editor */
   /** `session` changes each time the editor opens, so a save that finishes later can tell it's no longer wanted. `saving` stops a second save while one is on its way. */
-  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false };
+  const ed = { rule: null, account: null, triggerKey: null, keywords: [], media: null, snapshot: "", reuse: false, session: 0, saving: false, followupWanted: false };
   const F = (id) => $("#f-" + id);
   const radio = (name) => { const r = $(`#editor input[name="${name}"]:checked`); return r ? r.value : null; };
   const setRadio = (name, value) => { const r = $(`#editor input[name="${name}"][value="${value}"]`); if (r) r.checked = true; };
-  const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public" };
+  const FIELD_INPUT = { name: "f-name", keywords: "f-keyword", link_text: "f-link_text", link_url: "f-link_url", link_button: "f-link_button", opener_text: "f-opener_text", opener_button: "f-opener_button", public_replies: "f-public", followup: "f-followup", followup_text: "f-followup_text" };
 
   const nameOf = (r) => r.name || "Untitled draft";
-  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true };
+  const NEW_RULE = { name: "", active: true, media_id: null, match_mode: "word", keywords: [], public_replies: [], flow: "direct", opener_text: "", opener_button: "Send me the link", link_text: "", link_url: "", link_button: "Open link", track_clicks: true, once_per_user: true, followup: false, followup_text: "" };
 
   /** A selector for the control that opened the editor, found again on close even if the list was redrawn. */
   const keyOf = (el) => (!el ? null : el.dataset && el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : el.id ? "#" + CSS.escape(el.id) : null);
@@ -1392,6 +1413,9 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     F("public").value = r.public_replies.join("\n");
     F("once_per_user").checked = r.once_per_user;
     F("track_clicks").checked = r.track_clicks;
+    // What the follow-up switch is set to. It shows off while Ask first or counting opens is off, and comes back with them.
+    ed.followupWanted = !!r.followup;
+    F("followup_text").value = r.followup_text || "";
     setRadio("scope", r.media_id || reuse ? "one" : "any");
     setRadio("match_mode", r.match_mode);
     setRadio("flow", r.flow);
@@ -1441,6 +1465,8 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
       link_button: F("link_button").value,
       track_clicks: F("track_clicks").checked,
       once_per_user: F("once_per_user").checked,
+      followup: F("followup").checked,
+      followup_text: F("followup_text").value,
     };
   }
 
@@ -1485,6 +1511,16 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     $("#link-button-help").textContent = opener
       ? "Buttons show in the Instagram app. People on instagram.com can't tap the first button, so they don't get this message."
       : "Buttons show in the Instagram app, not on instagram.com. To reach people on the web too, add {link} to the message.";
+    // A follow-up needs the conversation a tap opens, and a counted link to know it was opened.
+    const track = F("track_clicks").checked, canFollow = opener && track;
+    F("followup").disabled = !canFollow;
+    F("followup").checked = canFollow && ed.followupWanted;
+    $("#followup-fields").hidden = !F("followup").checked;
+    $("#help-followup").textContent = !opener
+      ? "Works with Ask first. Instagram lets you message someone again only after they tap a button."
+      : !track
+        ? "Needs Count link opens, below. That's how Skedwave knows they opened the link."
+        : "They get one more message the first time they open the link.";
     $("#flow-help").textContent = opener
       ? "They get a message with a button first. Tapping it starts the conversation, then the link arrives. On instagram.com the button doesn't show, so people reading there can't ask for the link."
       : "They get the message and the link button right away.";
@@ -1500,10 +1536,11 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     }
   }
 
-  ["name", "opener_text", "opener_button", "link_text", "link_button", "link_url"].forEach((id) =>
+  ["name", "opener_text", "opener_button", "link_text", "link_button", "link_url", "followup_text"].forEach((id) =>
     F(id).addEventListener("input", () => { clearError(id); counters(); preview(); }));
-  // Counting opens changes the link the message shows.
-  F("track_clicks").addEventListener("change", preview);
+  // Counting opens changes the link the message shows, and whether a follow-up can be sent.
+  F("track_clicks").addEventListener("change", () => { clearError("followup"); sync(); });
+  F("followup").addEventListener("change", () => { ed.followupWanted = F("followup").checked; clearError("followup"); clearError("followup_text"); sync(); });
 
   /** Public replies: say as you type when there are too many or one is too long, instead of dropping them on save. */
   function publicCheck() {
@@ -1669,6 +1706,10 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     // {link} shows as it will in the DM: a counted link is this app's short address.
     const shown = v.track_clicks ? `${location.host}/l/…` : v.link_url.trim() || "https://…";
     thread.push(them(igCard(v.link_text, "Your message", v.link_button, "Open link", shown)));
+    if (v.followup) {
+      thread.push(h("p", { class: "ig-note", "aria-hidden": "true" }, "After they open the link"));
+      thread.push(them(h("div", { class: "ig-card" }, v.followup_text.trim() ? h("p", {}, v.followup_text) : h("p", { class: "pv-empty" }, "Your follow-up message"))));
+    }
     $("#pv-thread").replaceChildren(...thread);
     pinThread();
     $("#pv-foot").textContent = v.public_replies.length > 1 ? `Each comment gets one of your ${v.public_replies.length} public replies, picked at random.` : "";
@@ -1687,7 +1728,7 @@ a.thumb-link:hover img.thumb { opacity: 0.85; }
     if (name === "dm") pinThread();
   }
   $$('#editor input[name="pv_screen"]').forEach((r) => r.addEventListener("change", () => showScreen(r.value)));
-  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm" };
+  const SCREEN_FOR = { "f-keyword": "comments", "f-public": "comments", "f-opener_text": "dm", "f-opener_button": "dm", "f-link_text": "dm", "f-link_button": "dm", "f-link_url": "dm", "f-followup": "dm", "f-followup_text": "dm" };
   $("#editor").addEventListener("focusin", (e) => {
     const name = SCREEN_FOR[e.target.id] || (e.target.name === "match_mode" ? "comments" : e.target.name === "flow" ? "dm" : null);
     if (name && radio("pv_screen") !== name) showScreen(name);
