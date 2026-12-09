@@ -19,7 +19,7 @@ export interface GraphCall {
   body: any;
   auth: string | null;
 }
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 
 /**
  * A fake Meta Graph API. Answers like Meta does for one Instagram account linked to a
@@ -73,7 +73,7 @@ export function fakeGraph(
     };
     calls.push(c);
     const r = override?.(c) ?? defaults(c);
-    return new Response(JSON.stringify(r.body), { status: r.status ?? 200, headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify(r.body), { status: r.status ?? 200, headers: { "content-type": "application/json", ...r.headers } });
   });
   return {
     calls,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classify, modeForToken } from "../src/graph";
+import { classify, modeForToken, usageFrom } from "../src/graph";
 
 describe("classify", () => {
   const kind = (status: number, err?: object) => classify(status, err as never).kind;
@@ -32,5 +32,14 @@ describe("modeForToken", () => {
   it("tells Instagram tokens from Facebook ones", () => {
     expect(modeForToken("IGAAx123")).toBe("instagram");
     expect(modeForToken("EAAB123")).toBe("unified");
+  });
+});
+
+describe("usageFrom", () => {
+  it("reads the highest figure from Meta's usage headers", () => {
+    expect(usageFrom(new Headers())).toBeNull();
+    expect(usageFrom(new Headers({ "x-app-usage": '{"call_count":28,"total_time":41,"total_cputime":9}' }))).toBe(41);
+    expect(usageFrom(new Headers({ "x-business-use-case-usage": '{"178":[{"type":"instagram","call_count":87,"total_cputime":3,"total_time":5}]}' }))).toBe(87);
+    expect(usageFrom(new Headers({ "x-app-usage": "not json" }))).toBeNull();
   });
 });

@@ -39,7 +39,9 @@ const DM_BLOCK_FIRST = 30 * MINUTE;    // first pause
 const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up to this
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
 const GENTLE_GAP = MINUTE;              // the backlog's gap to start with; doubles each time Meta says slow down
-const GENTLE_GAP_MAX = 8 * MINUTE;             // at most one first DM per this, while going slowly
+const GENTLE_GAP_MAX = 8 * MINUTE;
+const USAGE_HIGH = 80;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog waits
+const USAGE_FRESH = 10 * MINUTE;       // a reading this old says nothing: let one backlog DM go and read it again             // at most one first DM per this, while going slowly
 const CATCH_UP_AFTER = HOUR;           // a comment older than this when its DM goes out gets the DM only: no public reply, no like
 const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
 // For a comment a block held back, refused again after DMs worked: about this comment, so it doesn't count towards a new block.
@@ -278,6 +280,10 @@ export class AccountDO extends DurableObject<Env> {
   private slotFreeAt = 0;
   /** When the last first DM was tried. In memory: after a restart the gap just starts over. */
   private lastDmAt = 0;
+  /** The gap after that DM: a random 5 to 10 s (DM_MIN_GAP_SECONDS to twice that). */
+  private dmGap = 0;
+  /** Meta's latest usage reading. In memory: every answer brings a new one. */
+  private usage = { percent: 0, at: 0 };
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
   private watchingUntil = 0;
   /** Post id from a webhook (or "comment:<id>" when it named none) → the post the comment is really on. */
@@ -367,6 +373,7 @@ export class AccountDO extends DurableObject<Env> {
       pageToken: pagePlain,
       version: this.env.GRAPH_VERSION || "v27.0",
       baseOverride: this.env.GRAPH_BASE_OVERRIDE,
+      onUsage: (percent) => { this.usage = { percent, at: Date.now() }; },
     };
     return this.credsCache;
   }
@@ -485,7 +492,7 @@ export class AccountDO extends DurableObject<Env> {
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
     // A few seconds between first DMs, so comments that piled up during a pause don't go out at once.
-    const gapFree = this.lastDmAt + limitsFrom(this.env).dmGapMs;
+    const gapFree = this.lastDmAt + this.dmGap;
     if (gapFree > now) return gapFree;
     const limit = limitsFrom(this.env).dmPerHour;
     const used = this.dmUsed(now);
@@ -507,6 +514,22 @@ export class AccountDO extends DurableObject<Env> {
   private catchUpFreeAt(now: number): number {
     if (this.num("gentle_until") <= now) return now;
     return Math.max(now, this.num("catchup_last_at") + this.catchUpGap(now));
+  }
+
+  /** While Meta's gauge reads USAGE_HIGH or more, the backlog waits; links and new comments don't. */
+  private gaugeFreeAt(now: number): number {
+    const { percent, at } = this.usage;
+    return percent >= USAGE_HIGH && now - at < USAGE_FRESH ? at + USAGE_FRESH : now;
+  }
+
+  /** When the backlog (comments over an hour old) may send its next DM. */
+  private oldFreeAt(now: number): number {
+    return Math.max(this.catchUpFreeAt(now), this.gaugeFreeAt(now));
+  }
+
+  /** New comments go ahead of old ones while catching up, or while the gauge is high. */
+  private splitQueue(now: number): boolean {
+    return this.num("gentle_until") > now || this.gaugeFreeAt(now) > now;
   }
 
   /**
@@ -555,13 +578,13 @@ export class AccountDO extends DurableObject<Env> {
     if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil()));
     if (followup !== null) times.push(Math.max(followup, now, this.pausedUntil()));
     if (ev !== null) {
-      if (this.num("gentle_until") > now) {
+      if (this.splitQueue(now)) {
         // Catching up: new comments at the normal pace, the rest on the slow lane. Uses events_waiting_new.
         const fresh = this.sql.exec<{ t: number | null }>(
           `SELECT MIN(next_at) AS t FROM events WHERE status = 'queued' AND created_at >= ?`, now - CATCH_UP_AFTER,
         ).one().t;
         if (fresh !== null) times.push(Math.max(fresh, this.earliestSend(now)));
-        times.push(Math.max(ev, this.earliestSend(now), this.catchUpFreeAt(now)));
+        times.push(Math.max(ev, this.earliestSend(now), this.oldFreeAt(now)));
       } else {
         times.push(Math.max(ev, this.earliestSend(now)));
       }
@@ -1186,6 +1209,8 @@ export class AccountDO extends DurableObject<Env> {
     const unclearBefore = ev.attempts > 0;
     if (ev.created_at < now - CATCH_UP_AFTER && this.num("gentle_until") > now) this.setKv("catchup_last_at", now);
     this.lastDmAt = now;
+    const gapBase = limitsFrom(this.env).dmGapMs;
+    this.dmGap = gapBase + Math.random() * gapBase;
     if (rule.flow === "direct") this.armLink(rule);
     const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
@@ -1436,13 +1461,13 @@ export class AccountDO extends DurableObject<Env> {
       // New comments first, at the normal pace; the backlog from a pause only when its slow lane has room.
       let ev: EventRow | undefined;
       if (!tap && !fu && this.dmRoom(t)) {
-        const catchingUp = this.num("gentle_until") > t;
+        const catchingUp = this.splitQueue(t);
         if (catchingUp) {
           ev = this.sql.exec<EventRow>(
             `SELECT * FROM events WHERE status = 'queued' AND created_at >= ? AND next_at <= ? ORDER BY next_at LIMIT 1`, t - CATCH_UP_AFTER, t,
           ).toArray()[0];
         }
-        if (!ev && (!catchingUp || this.catchUpFreeAt(t) <= t)) {
+        if (!ev && (!catchingUp || this.oldFreeAt(t) <= t)) {
           ev = this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
         }
       }
@@ -1606,6 +1631,7 @@ export class AccountDO extends DurableObject<Env> {
       paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
       pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
       slow_until: gentle > now ? gentle : null,
+      instagram_usage: this.usage.at ? { percent: this.usage.percent, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now } : null,
       minutes_between_dms: gentle > now ? GENTLE_GAP / MINUTE : null,
     };
   }

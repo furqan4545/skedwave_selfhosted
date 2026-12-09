@@ -21,6 +21,33 @@ export interface GraphCreds {
   pageToken: string | null;
   version: string;
   baseOverride?: string;
+  /** Hears how much of Meta's hourly allowance is used, from every answer that says so. */
+  onUsage?: (percent: number) => void;
+}
+
+/**
+ * How much of its hourly allowance the app has used, as Meta reports it on each answer:
+ * the highest of the app-wide figures (X-App-Usage) and the per-account ones
+ * (X-Business-Use-Case-Usage). At 100 Meta answers "slow down". Null when neither is there.
+ */
+export function usageFrom(headers: Headers): number | null {
+  let top: number | null = null;
+  const take = (o: unknown) => {
+    if (!o || typeof o !== "object") return;
+    for (const k of ["call_count", "total_cputime", "total_time"]) {
+      const v = Number((o as Record<string, unknown>)[k]);
+      if (Number.isFinite(v)) top = Math.max(top ?? 0, v);
+    }
+  };
+  try {
+    const app = headers.get("x-app-usage");
+    if (app) take(JSON.parse(app));
+    const buc = headers.get("x-business-use-case-usage");
+    if (buc) for (const list of Object.values(JSON.parse(buc) as Record<string, unknown>)) if (Array.isArray(list)) list.forEach(take);
+  } catch {
+    /* a header we can't read tells us nothing */
+  }
+  return top;
 }
 
 export type ErrorKind =
@@ -80,7 +107,7 @@ function host(c: Pick<GraphCreds, "mode" | "baseOverride">): string {
 }
 
 async function call<T>(
-  c: Pick<GraphCreds, "mode" | "version" | "baseOverride">,
+  c: Pick<GraphCreds, "mode" | "version" | "baseOverride" | "onUsage">,
   token: string,
   method: "GET" | "POST" | "DELETE",
   path: string,
@@ -105,6 +132,8 @@ async function call<T>(
     const local = /too many subrequests/i.test(String(err));
     return { ok: false, error: { kind: "unknown", status: 0, code: null, subcode: null, message: `network: ${String(err).slice(0, 200)}`, local } };
   }
+  const usage = c.onUsage ? usageFrom(res.headers) : null;
+  if (usage !== null) c.onUsage!(usage);
   let body: unknown = null;
   try {
     body = await res.json();
