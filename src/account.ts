@@ -293,6 +293,7 @@ export class AccountDO extends DurableObject<Env> {
     const kind = "text" in message ? "plain text" : `${message.attachment.payload.template_type} message`;
     const t = this.sendTimes.get(kind) ?? { n: 0, ms: 0, max: 0 };
     this.sendTimes.set(kind, { n: t.n + 1, ms: t.ms + ms, max: Math.max(t.max, ms) });
+    console.log(`meta-time ${kind}: ${ms} ms, usage ${this.usage.percent}% (${this.usage.detail})`);
   }
 
   private loadUsage() {
