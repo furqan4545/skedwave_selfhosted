@@ -416,6 +416,25 @@ describe("comment to DM", () => {
     expect(sent.like_status).toMatch(/^skipped: the comment was over an hour old/);
   });
 
+  it("catching up: each time Meta says slow down, the backlog goes at half the speed", async () => {
+    let slow = false;
+    const { cookie } = await setup("1137", RULE, (c) =>
+      slow && c.method === "POST" && c.path.endsWith("/messages") ? { status: 400, body: { error: { code: 4, message: "Application request limit reached" } } } : undefined,
+    );
+    const stub = stubFor("1137");
+    const kv = (key: string) =>
+      runInDurableObject(stub, (_o: unknown, state: DurableObjectState) =>
+        state.storage.sql.exec<{ value: string }>(`SELECT value FROM kv WHERE key = ?`, key).toArray()[0]?.value ?? null);
+    await runInDurableObject(stub, (_o: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec(`INSERT INTO kv (key, value, updated_at) VALUES ('gentle_until', ?, 0)`, String(Date.now() + 3600_000));
+    });
+    slow = true;
+    await postWebhook(commentHook("1137", { id: "C1", text: "link", from: "U1" }));
+    await drain("1137");
+    expect((await api(cookie, "GET", "/accounts/1137/overview")).data.status.pause_kind).toBe("throttle");
+    expect(Number(await kv("catchup_gap_ms"))).toBe(2 * 60_000);
+  });
+
   it("someone who tapped twice while sending was paused gets the link once", async () => {
     const { g, cookie, ruleId } = await setup("1136", { ...RULE, flow: "opener", opener_text: "Want the guide?", opener_button: "Send it" });
     await postWebhook(commentHook("1136", { id: "C1", text: "link", from: "U1" }));

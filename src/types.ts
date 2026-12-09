@@ -15,6 +15,7 @@ export interface Env {
   /* Vars (wrangler.jsonc) */
   META_APP_ID?: string;       // Lets the health check confirm *this* app is the one subscribed.
   GRAPH_VERSION?: string;     // e.g. v27.0
+  DM_MIN_GAP_SECONDS?: string; // Least time between two first DMs, so a queue never goes out in one burst. 0 turns it off.
   DM_PER_HOUR?: string;       // First DMs (private replies) per hour, per account. Meta allows 750. Tap links don't count.
   PUBLIC_REPLIES_PER_HOUR?: string;
   PUBLIC_REPLIES_PER_DAY?: string;
@@ -119,6 +120,7 @@ export interface Limits {
   publicPerDay: number;
   likesPerHour: number;
   likesPerDay: number;
+  dmGapMs: number;
 }
 
 export function limitsFrom(env: Env): Limits {
@@ -132,5 +134,6 @@ export function limitsFrom(env: Env): Limits {
     publicPerDay: n(env.PUBLIC_REPLIES_PER_DAY, 100),
     likesPerHour: n(env.LIKES_PER_HOUR, 100),
     likesPerDay: n(env.LIKES_PER_DAY, 1000),
+    dmGapMs: (Number.isFinite(Number(env.DM_MIN_GAP_SECONDS)) && env.DM_MIN_GAP_SECONDS !== undefined && env.DM_MIN_GAP_SECONDS !== "" ? Math.max(0, Number(env.DM_MIN_GAP_SECONDS)) : 20) * 1000,
   };
 }

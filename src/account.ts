@@ -38,7 +38,8 @@ const QUEUE_COUNT_CAP = 100;           // the dashboard says "100+" rather than 
 const DM_BLOCK_FIRST = 30 * MINUTE;    // first pause
 const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up to this
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
-const GENTLE_GAP = MINUTE;             // at most one first DM per this, while going slowly
+const GENTLE_GAP = MINUTE;              // the backlog's gap to start with; doubles each time Meta says slow down
+const GENTLE_GAP_MAX = 8 * MINUTE;             // at most one first DM per this, while going slowly
 const CATCH_UP_AFTER = HOUR;           // a comment older than this when its DM goes out gets the DM only: no public reply, no like
 const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
 // For a comment a block held back, refused again after DMs worked: about this comment, so it doesn't count towards a new block.
@@ -275,6 +276,8 @@ export class AccountDO extends DurableObject<Env> {
   private sendCounts = new Map<string, { at: number; n: number }>();
   /** While the hourly budget is full: when its next slot frees. No comment's DM can go out before then (a tap's link can). */
   private slotFreeAt = 0;
+  /** When the last first DM was tried. In memory: after a restart the gap just starts over. */
+  private lastDmAt = 0;
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
   private watchingUntil = 0;
   /** Post id from a webhook (or "comment:<id>" when it named none) → the post the comment is really on. */
@@ -481,6 +484,9 @@ export class AccountDO extends DurableObject<Env> {
   /** When the hourly DM budget next has room: now, or when enough of the last hour's sends age out. */
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
+    // A few seconds between first DMs, so comments that piled up during a pause don't go out at once.
+    const gapFree = this.lastDmAt + limitsFrom(this.env).dmGapMs;
+    if (gapFree > now) return gapFree;
     const limit = limitsFrom(this.env).dmPerHour;
     const used = this.dmUsed(now);
     if (used < limit) return now;
@@ -500,7 +506,29 @@ export class AccountDO extends DurableObject<Env> {
    */
   private catchUpFreeAt(now: number): number {
     if (this.num("gentle_until") <= now) return now;
-    return Math.max(now, this.num("catchup_last_at") + GENTLE_GAP);
+    return Math.max(now, this.num("catchup_last_at") + this.catchUpGap(now));
+  }
+
+  /**
+   * The backlog's gap. Each time Meta says slow down it doubles (1, 2, 4, 8 min); after an
+   * hour with no complaint it halves again, back to 1 min.
+   */
+  private catchUpGap(now: number): number {
+    let gap = this.num("catchup_gap_ms") || GENTLE_GAP;
+    if (gap > GENTLE_GAP && now - this.num("catchup_gap_at") > HOUR) {
+      gap = Math.max(GENTLE_GAP, gap / 2);
+      this.setKv("catchup_gap_ms", gap === GENTLE_GAP ? null : gap);
+      this.setKv("catchup_gap_at", gap === GENTLE_GAP ? null : now);
+    }
+    return gap;
+  }
+
+  /** Meta said slow down: the backlog goes at half the speed from now on. */
+  private slowCatchUp(now: number) {
+    if (this.num("gentle_until") <= now) return;
+    const gap = Math.min(GENTLE_GAP_MAX, (this.num("catchup_gap_ms") || GENTLE_GAP) * 2);
+    this.setKv("catchup_gap_ms", gap);
+    this.setKv("catchup_gap_at", now);
   }
 
   private dmRoom(now: number): boolean {
@@ -991,6 +1019,7 @@ export class AccountDO extends DurableObject<Env> {
     switch (e.kind) {
       case "throttle": {
         this.pause("throttle", this.throttleBackoff(), `Meta asked to slow down (code ${code}). Sending resumes automatically.`);
+        this.slowCatchUp(now);
         requeue(this.pausedUntil(), "Waiting: Meta asked to slow down.");
         return "stop";
       }
@@ -1156,6 +1185,7 @@ export class AccountDO extends DurableObject<Env> {
     // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
     const unclearBefore = ev.attempts > 0;
     if (ev.created_at < now - CATCH_UP_AFTER && this.num("gentle_until") > now) this.setKv("catchup_last_at", now);
+    this.lastDmAt = now;
     if (rule.flow === "direct") this.armLink(rule);
     const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
