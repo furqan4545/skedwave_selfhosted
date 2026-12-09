@@ -22,7 +22,7 @@ export interface GraphCreds {
   version: string;
   baseOverride?: string;
   /** Hears how much of Meta's hourly allowance is used, from every answer that says so. */
-  onUsage?: (percent: number) => void;
+  onUsage?: (percent: number, detail: string) => void;
 }
 
 /**
@@ -30,24 +30,27 @@ export interface GraphCreds {
  * the highest of the app-wide figures (X-App-Usage) and the per-account ones
  * (X-Business-Use-Case-Usage). At 100 Meta answers "slow down". Null when neither is there.
  */
-export function usageFrom(headers: Headers): number | null {
+export function usageFrom(headers: Headers): { percent: number; detail: string } | null {
   let top: number | null = null;
-  const take = (o: unknown) => {
+  const parts: string[] = [];
+  const take = (o: unknown, label: string) => {
     if (!o || typeof o !== "object") return;
     for (const k of ["call_count", "total_cputime", "total_time"]) {
       const v = Number((o as Record<string, unknown>)[k]);
-      if (Number.isFinite(v)) top = Math.max(top ?? 0, v);
+      if (!Number.isFinite(v)) continue;
+      top = Math.max(top ?? 0, v);
+      parts.push(`${label} ${k} ${v}%`);
     }
   };
   try {
     const app = headers.get("x-app-usage");
-    if (app) take(JSON.parse(app));
+    if (app) take(JSON.parse(app), "app");
     const buc = headers.get("x-business-use-case-usage");
-    if (buc) for (const list of Object.values(JSON.parse(buc) as Record<string, unknown>)) if (Array.isArray(list)) list.forEach(take);
+    if (buc) for (const list of Object.values(JSON.parse(buc) as Record<string, unknown>)) if (Array.isArray(list)) list.forEach((o) => take(o, "account"));
   } catch {
     /* a header we can't read tells us nothing */
   }
-  return top;
+  return top === null ? null : { percent: top, detail: parts.join(", ") };
 }
 
 export type ErrorKind =
@@ -133,7 +136,7 @@ async function call<T>(
     return { ok: false, error: { kind: "unknown", status: 0, code: null, subcode: null, message: `network: ${String(err).slice(0, 200)}`, local } };
   }
   const usage = c.onUsage ? usageFrom(res.headers) : null;
-  if (usage !== null) c.onUsage!(usage);
+  if (usage !== null) c.onUsage!(usage.percent, usage.detail);
   let body: unknown = null;
   try {
     body = await res.json();

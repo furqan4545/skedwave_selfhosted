@@ -40,7 +40,8 @@ const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up t
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
 const GENTLE_GAP = MINUTE;              // the backlog's gap to start with; doubles each time Meta says slow down
 const GENTLE_GAP_MAX = 8 * MINUTE;
-const USAGE_HIGH = 80;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog waits
+const USAGE_HIGH = 80;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog, public replies and likes wait
+const USAGE_FULL = 95;                 // ...and new comments too, so the links people tapped for aren't stuck behind a long stop
 const USAGE_FRESH = 10 * MINUTE;       // a reading this old says nothing: let one backlog DM go and read it again             // at most one first DM per this, while going slowly
 const CATCH_UP_AFTER = HOUR;           // a comment older than this when its DM goes out gets the DM only: no public reply, no like
 const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
@@ -283,7 +284,7 @@ export class AccountDO extends DurableObject<Env> {
   /** The gap after that DM: a random 5 to 10 s (DM_MIN_GAP_SECONDS to twice that). */
   private dmGap = 0;
   /** Meta's latest usage reading. In memory: every answer brings a new one. */
-  private usage = { percent: 0, at: 0 };
+  private usage = { percent: 0, at: 0, detail: "" };
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
   private watchingUntil = 0;
   /** Post id from a webhook (or "comment:<id>" when it named none) → the post the comment is really on. */
@@ -373,7 +374,7 @@ export class AccountDO extends DurableObject<Env> {
       pageToken: pagePlain,
       version: this.env.GRAPH_VERSION || "v27.0",
       baseOverride: this.env.GRAPH_BASE_OVERRIDE,
-      onUsage: (percent) => { this.usage = { percent, at: Date.now() }; },
+      onUsage: (percent, detail) => { this.usage = { percent, at: Date.now(), detail }; },
     };
     return this.credsCache;
   }
@@ -517,9 +518,13 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** While Meta's gauge reads USAGE_HIGH or more, the backlog waits; links and new comments don't. */
-  private gaugeFreeAt(now: number): number {
-    const { percent, at } = this.usage;
-    return percent >= USAGE_HIGH && now - at < USAGE_FRESH ? at + USAGE_FRESH : now;
+  private gaugeFreeAt(now: number, level = USAGE_HIGH): number {
+    return this.gauge(now) >= level ? this.usage.at + USAGE_FRESH : now;
+  }
+
+  /** Meta's latest usage reading, or 0 when it's too old to say anything. */
+  private gauge(now: number): number {
+    return now - this.usage.at < USAGE_FRESH ? this.usage.percent : 0;
   }
 
   /** When the backlog (comments over an hour old) may send its next DM. */
@@ -583,7 +588,7 @@ export class AccountDO extends DurableObject<Env> {
         const fresh = this.sql.exec<{ t: number | null }>(
           `SELECT MIN(next_at) AS t FROM events WHERE status = 'queued' AND created_at >= ?`, now - CATCH_UP_AFTER,
         ).one().t;
-        if (fresh !== null) times.push(Math.max(fresh, this.earliestSend(now)));
+        if (fresh !== null) times.push(Math.max(fresh, this.earliestSend(now), this.gaugeFreeAt(now, USAGE_FULL)));
         times.push(Math.max(ev, this.earliestSend(now), this.oldFreeAt(now)));
       } else {
         times.push(Math.max(ev, this.earliestSend(now)));
@@ -898,10 +903,17 @@ export class AccountDO extends DurableObject<Env> {
     this.setKv("gentle_until", now + GENTLE_FOR);
   }
 
-  /** Meta told us to slow down: back off 15 min, doubling up to 4 h, reset by the next success. */
+  /**
+   * Meta told us to slow down: back off 15 min, doubling up to 4 h while it keeps saying so.
+   * Meta counts the last full hour, so one success right after a stop doesn't mean the hour
+   * has room: only two quiet hours start the count over.
+   */
   private throttleBackoff(): number {
-    const next = Math.min(Math.max(this.num("backoff_ms") * 2, 15 * MINUTE), 4 * HOUR);
+    const now = Date.now();
+    const again = now - this.num("throttle_at") < 2 * HOUR;
+    const next = again ? Math.min(Math.max(this.num("backoff_ms") * 2, 15 * MINUTE), 4 * HOUR) : 15 * MINUTE;
     this.setKv("backoff_ms", next);
+    this.setKv("throttle_at", now);
     return next;
   }
 
@@ -1041,7 +1053,8 @@ export class AccountDO extends DurableObject<Env> {
 
     switch (e.kind) {
       case "throttle": {
-        this.pause("throttle", this.throttleBackoff(), `Meta asked to slow down (code ${code}). Sending resumes automatically.`);
+        const gauge = this.usage.at && now - this.usage.at < 10 * MINUTE ? ` Last usage reading: ${this.usage.percent}%.` : "";
+        this.pause("throttle", this.throttleBackoff(), `Meta asked to slow down (code ${code}${e.subcode ? `/${e.subcode}` : ""}: ${e.message.slice(0, 140)}).${gauge} Sending resumes automatically.`);
         this.slowCatchUp(now);
         requeue(this.pausedUntil(), "Waiting: Meta asked to slow down.");
         return "stop";
@@ -1231,11 +1244,15 @@ export class AccountDO extends DurableObject<Env> {
       if (plan && "text" in plan) plan = { skip: "skipped: the comment was over an hour old when its DM went out" };
       if (like === "go") like = { skip: "skipped: the comment was over an hour old when its DM went out" };
     }
+    // Instagram's hourly allowance for this app is nearly used up: the DM matters, the extras can go.
+    if (this.gauge(Date.now()) >= USAGE_HIGH) {
+      if (plan && "text" in plan) plan = { skip: "skipped: Instagram's hourly limit for this app was nearly used up" };
+      if (like === "go") like = { skip: "skipped: Instagram's hourly limit for this app was nearly used up" };
+    }
     this.markSent(
       ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null,
       plan && "skip" in plan ? plan.skip : null, like && like !== "go" ? like.skip : null,
     );
-    this.setKv("backoff_ms", null);
     this.dmWorked(Date.now());
     const outcome = plan && "text" in plan ? await this.publicReply(ev, plan.text, c) : "next";
     return outcome === "next" && like === "go" ? this.likeComment(ev, c) : outcome;
@@ -1357,7 +1374,6 @@ export class AccountDO extends DurableObject<Env> {
     }
     this.finish("taps", tap.mid, "sent", note);
     this.linkWentOut(rule);
-    this.setKv("backoff_ms", null);
     return "next";
   }
 
@@ -1401,7 +1417,6 @@ export class AccountDO extends DurableObject<Env> {
     const r = await this.send(c, { id: f.user_id }, { text: truncateUtf8(rule.followup_text, 1000) }, "msg");
     if (!r.ok) return this.onFailure("followups", f.code, f.attempts + 1, rule.id, r.error, 2);
     this.finish("followups", f.code, "sent", null);
-    this.setKv("backoff_ms", null);
     return "next";
   }
 
@@ -1462,7 +1477,7 @@ export class AccountDO extends DurableObject<Env> {
       let ev: EventRow | undefined;
       if (!tap && !fu && this.dmRoom(t)) {
         const catchingUp = this.splitQueue(t);
-        if (catchingUp) {
+        if (catchingUp && this.gaugeFreeAt(t, USAGE_FULL) <= t) {
           ev = this.sql.exec<EventRow>(
             `SELECT * FROM events WHERE status = 'queued' AND created_at >= ? AND next_at <= ? ORDER BY next_at LIMIT 1`, t - CATCH_UP_AFTER, t,
           ).toArray()[0];
@@ -1631,7 +1646,9 @@ export class AccountDO extends DurableObject<Env> {
       paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
       pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
       slow_until: gentle > now ? gentle : null,
-      instagram_usage: this.usage.at ? { percent: this.usage.percent, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now } : null,
+      instagram_usage: this.usage.at
+        ? { percent: this.usage.percent, detail: this.usage.detail, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now, new_comments_waiting_for_it: this.gaugeFreeAt(now, USAGE_FULL) > now }
+        : null,
       minutes_between_dms: gentle > now ? GENTLE_GAP / MINUTE : null,
     };
   }
@@ -1931,6 +1948,7 @@ export class AccountDO extends DurableObject<Env> {
     this.setKv("blocked_until", null);
     this.setKv("blocked_reason", null);
     this.setKv("backoff_ms", null);
+    this.setKv("throttle_at", null);
     this.setKv("public_paused_until", null);
     this.setKv("like_paused_until", null);
     this.setKv("like_pause_kind", null);

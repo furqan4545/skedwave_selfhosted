@@ -38,8 +38,11 @@ describe("modeForToken", () => {
 describe("usageFrom", () => {
   it("reads the highest figure from Meta's usage headers", () => {
     expect(usageFrom(new Headers())).toBeNull();
-    expect(usageFrom(new Headers({ "x-app-usage": '{"call_count":28,"total_time":41,"total_cputime":9}' }))).toBe(41);
-    expect(usageFrom(new Headers({ "x-business-use-case-usage": '{"178":[{"type":"instagram","call_count":87,"total_cputime":3,"total_time":5}]}' }))).toBe(87);
+    expect(usageFrom(new Headers({ "x-app-usage": '{"call_count":28,"total_time":41,"total_cputime":9}' }))).toEqual({
+      percent: 41,
+      detail: "app call_count 28%, app total_cputime 9%, app total_time 41%",
+    });
+    expect(usageFrom(new Headers({ "x-business-use-case-usage": '{"178":[{"type":"instagram","call_count":87,"total_cputime":3,"total_time":5}]}' }))?.percent).toBe(87);
     expect(usageFrom(new Headers({ "x-app-usage": "not json" }))).toBeNull();
   });
 });
