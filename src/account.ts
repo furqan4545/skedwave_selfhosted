@@ -285,6 +285,18 @@ export class AccountDO extends DurableObject<Env> {
   private dmGap = 0;
   /** Meta's latest usage reading. In memory: every answer brings a new one. */
   private usage = { percent: 0, at: 0, detail: "" };
+  private usageLoaded = false;
+
+  private loadUsage() {
+    if (this.usageLoaded) return;
+    this.usageLoaded = true;
+    try {
+      const u = JSON.parse(this.kv("usage") ?? "null") as { percent: number; at: number; detail: string } | null;
+      if (u && Number.isFinite(u.percent) && Number.isFinite(u.at)) this.usage = u;
+    } catch {
+      /* nothing saved */
+    }
+  }
   /** Until when the dashboard is open. Comments that need no answer are only logged then. */
   private watchingUntil = 0;
   /** Post id from a webhook (or "comment:<id>" when it named none) → the post the comment is really on. */
@@ -374,7 +386,7 @@ export class AccountDO extends DurableObject<Env> {
       pageToken: pagePlain,
       version: this.env.GRAPH_VERSION || "v27.0",
       baseOverride: this.env.GRAPH_BASE_OVERRIDE,
-      onUsage: (percent, detail) => { this.usage = { percent, at: Date.now(), detail }; },
+      onUsage: (percent, detail) => this.noteUsage(percent, detail),
     };
     return this.credsCache;
   }
@@ -522,8 +534,20 @@ export class AccountDO extends DurableObject<Env> {
     return this.gauge(now) >= level ? this.usage.at + USAGE_FRESH : now;
   }
 
+  /**
+   * Keep Meta's reading in memory, and in storage when it moved (5 points, or 5 minutes), so a
+   * reading survives the object going idle and the dashboard can show it, for one row at most.
+   */
+  private noteUsage(percent: number, detail: string) {
+    const now = Date.now();
+    const before = this.usage;
+    this.usage = { percent, at: now, detail };
+    if (Math.abs(percent - before.percent) >= 5 || now - before.at > 5 * MINUTE) this.setKv("usage", JSON.stringify(this.usage));
+  }
+
   /** Meta's latest usage reading, or 0 when it's too old to say anything. */
   private gauge(now: number): number {
+    if (!this.usage.at) this.loadUsage();
     return now - this.usage.at < USAGE_FRESH ? this.usage.percent : 0;
   }
 
@@ -1646,7 +1670,7 @@ export class AccountDO extends DurableObject<Env> {
       paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
       pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
       slow_until: gentle > now ? gentle : null,
-      instagram_usage: this.usage.at
+      instagram_usage: (this.loadUsage(), this.usage.at)
         ? { percent: this.usage.percent, detail: this.usage.detail, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now, new_comments_waiting_for_it: this.gaugeFreeAt(now, USAGE_FULL) > now }
         : null,
       minutes_between_dms: gentle > now ? GENTLE_GAP / MINUTE : null,
