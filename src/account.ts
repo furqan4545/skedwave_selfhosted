@@ -167,6 +167,10 @@ const MIGRATIONS: string[][] = [
     `ALTER TABLE rules ADD COLUMN link_meta_url TEXT`,
     `ALTER TABLE rules ADD COLUMN link_meta_at INTEGER`,
   ],
+  [
+    // Finds the new comments in a long queue, so they can go ahead of the backlog from a pause.
+    `CREATE INDEX events_waiting_new ON events(status, created_at)`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -477,15 +481,6 @@ export class AccountDO extends DurableObject<Env> {
   /** When the hourly DM budget next has room: now, or when enough of the last hour's sends age out. */
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
-    // Right after a DM block lifts, a long queue would otherwise go out in one burst, which is
-    // how an account gets limited again. Space first DMs out for a day instead.
-    if (this.num("gentle_until") > now) {
-      const last = this.sql.exec<{ t: number | null }>(`SELECT MAX(created_at) AS t FROM sends WHERE kind = 'dm'`).one().t;
-      if (last !== null && last + GENTLE_GAP > now) {
-        this.slotFreeAt = last + GENTLE_GAP;
-        return this.slotFreeAt;
-      }
-    }
     const limit = limitsFrom(this.env).dmPerHour;
     const used = this.dmUsed(now);
     if (used < limit) return now;
@@ -496,6 +491,16 @@ export class AccountDO extends DurableObject<Env> {
     // No comment's DM can go out before then, so the answer holds until it passes.
     this.slotFreeAt = (row?.created_at ?? now) + HOUR + 1000;
     return this.slotFreeAt;
+  }
+
+  /**
+   * After a restriction, the comments that piled up (over an hour old) go out one per
+   * GENTLE_GAP for a day, so the backlog isn't one burst, which is how an account gets
+   * limited again. New comments don't wait for it: they go at the normal pace.
+   */
+  private catchUpFreeAt(now: number): number {
+    if (this.num("gentle_until") <= now) return now;
+    return Math.max(now, this.num("catchup_last_at") + GENTLE_GAP);
   }
 
   private dmRoom(now: number): boolean {
@@ -521,7 +526,18 @@ export class AccountDO extends DurableObject<Env> {
     const times: number[] = [];
     if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil()));
     if (followup !== null) times.push(Math.max(followup, now, this.pausedUntil()));
-    if (ev !== null) times.push(Math.max(ev, this.earliestSend(now)));
+    if (ev !== null) {
+      if (this.num("gentle_until") > now) {
+        // Catching up: new comments at the normal pace, the rest on the slow lane. Uses events_waiting_new.
+        const fresh = this.sql.exec<{ t: number | null }>(
+          `SELECT MIN(next_at) AS t FROM events WHERE status = 'queued' AND created_at >= ?`, now - CATCH_UP_AFTER,
+        ).one().t;
+        if (fresh !== null) times.push(Math.max(fresh, this.earliestSend(now)));
+        times.push(Math.max(ev, this.earliestSend(now), this.catchUpFreeAt(now)));
+      } else {
+        times.push(Math.max(ev, this.earliestSend(now)));
+      }
+    }
     return times.length ? Math.min(...times) : null;
   }
 
@@ -1139,6 +1155,7 @@ export class AccountDO extends DurableObject<Env> {
     // attempts > 0 means an earlier try had an unclear answer: requeues for a pause or
     // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
     const unclearBefore = ev.attempts > 0;
+    if (ev.created_at < now - CATCH_UP_AFTER && this.num("gentle_until") > now) this.setKv("catchup_last_at", now);
     if (rule.flow === "direct") this.armLink(rule);
     const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
@@ -1386,7 +1403,19 @@ export class AccountDO extends DurableObject<Env> {
       // Each pick reads one row from the (status, next_at) index.
       const tap = this.sql.exec<TapRow>(`SELECT * FROM taps WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
       const fu = tap ? undefined : this.sql.exec<FollowupRow>(`SELECT * FROM followups WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
-      const ev = tap || fu || !this.dmRoom(t) ? undefined : this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+      // New comments first, at the normal pace; the backlog from a pause only when its slow lane has room.
+      let ev: EventRow | undefined;
+      if (!tap && !fu && this.dmRoom(t)) {
+        const catchingUp = this.num("gentle_until") > t;
+        if (catchingUp) {
+          ev = this.sql.exec<EventRow>(
+            `SELECT * FROM events WHERE status = 'queued' AND created_at >= ? AND next_at <= ? ORDER BY next_at LIMIT 1`, t - CATCH_UP_AFTER, t,
+          ).toArray()[0];
+        }
+        if (!ev && (!catchingUp || this.catchUpFreeAt(t) <= t)) {
+          ev = this.sql.exec<EventRow>(`SELECT * FROM events WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
+        }
+      }
       if (!tap && !fu && !ev) break;
       const outcome = tap ? await this.deliverTap(tap, c) : fu ? await this.deliverFollowup(fu, c) : await this.deliverComment(ev!, c);
       // A pause set anywhere (here, or by a health check meanwhile) ends the run at once.

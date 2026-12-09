@@ -297,27 +297,17 @@ describe("comment to DM", () => {
     expect(ov.status.paused_until).toBeGreaterThan(Date.now() + 59 * 60_000);
     expect(ov.activity.every((a: any) => a.status === "queued")).toBe(true);
 
-    // The limit is lifted: the next try goes out, the block is over, and the rest go slowly.
+    // The limit is lifted: the next try goes out, the block is over. These comments are new,
+    // so they don't wait for the slow lane: they all go now.
     refusing = false;
     await endPause();
     await drain("1131");
-    expect(g.sends()).toHaveLength(5);
+    expect(g.sends()).toHaveLength(8);
     ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
     expect(ov.status.pause_kind).toBeNull();
-    expect(ov.activity.filter((a: any) => a.status === "sent")).toHaveLength(1);
-    expect(ov.activity.filter((a: any) => a.status === "queued")).toHaveLength(3);
+    expect(ov.activity.every((a: any) => a.status === "sent")).toBe(true);
     expect(await kv("dm_block_ms")).toBeNull();
     expect(Number(await kv("gentle_until"))).toBeGreaterThan(Date.now() + 23 * 3600_000);
-
-    // Three minutes later the next one goes.
-    await runInDurableObject(stub, (o: any, state: DurableObjectState) => {
-      state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 4 * 60000`);
-      o.slotFreeAt = 0;
-    });
-    await drain("1131");
-    expect(g.sends()).toHaveLength(6);
-    ov = (await api(cookie, "GET", "/accounts/1131/overview")).data;
-    expect(ov.activity.filter((a: any) => a.status === "sent")).toHaveLength(2);
   });
 
   it("spots the block when the Page route is refused before the account route", async () => {
@@ -1086,7 +1076,7 @@ describe("free plan budget", () => {
     const direct = (await written()) + 1;
     console.log(`rows written per answered comment (DM + public reply, whole life): ${direct}`);
     expect(g.sends()).toHaveLength(1);
-    expect(direct).toBeLessThanOrEqual(26);
+    expect(direct).toBeLessThanOrEqual(28); // 2 of these keep events_waiting_new current
   });
 
   it("writes few rows for an Ask first comment and its tap", async () => {
