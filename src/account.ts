@@ -40,8 +40,8 @@ const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up t
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
 const GENTLE_GAP = MINUTE;              // the backlog's gap to start with; doubles each time Meta says slow down
 const GENTLE_GAP_MAX = 8 * MINUTE;
-const USAGE_HIGH = 80;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog, public replies and likes wait
-const USAGE_FULL = 95;                 // ...and new comments too, so the links people tapped for aren't stuck behind a long stop
+const USAGE_HIGH = 70;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog, public replies and likes wait
+const USAGE_FULL = 85;                 // ...and new comments too, so the links people tapped for aren't stuck behind a long stop
 const USAGE_FRESH = 10 * MINUTE;       // a reading this old says nothing: let one backlog DM go and read it again             // at most one first DM per this, while going slowly
 const CATCH_UP_AFTER = HOUR;           // a comment older than this when its DM goes out gets the DM only: no public reply, no like
 const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
@@ -286,6 +286,14 @@ export class AccountDO extends DurableObject<Env> {
   /** Meta's latest usage reading. In memory: every answer brings a new one. */
   private usage = { percent: 0, at: 0, detail: "" };
   private usageLoaded = false;
+  /** How long Meta takes to answer each kind of message, in memory, to see what uses its time allowance. */
+  private sendTimes = new Map<string, { n: number; ms: number; max: number }>();
+
+  private timeSend(message: OutMessage, ms: number) {
+    const kind = "text" in message ? "plain text" : `${message.attachment.payload.template_type} message`;
+    const t = this.sendTimes.get(kind) ?? { n: 0, ms: 0, max: 0 };
+    this.sendTimes.set(kind, { n: t.n + 1, ms: t.ms + ms, max: Math.max(t.max, ms) });
+  }
 
   private loadUsage() {
     if (this.usageLoaded) return;
@@ -1012,7 +1020,9 @@ export class AccountDO extends DurableObject<Env> {
   private async send(c: GraphCreds, to: graph.Recipient, message: OutMessage, kind: "dm" | "msg") {
     const route = this.dmRoute(c);
     this.calls++;
+    const started = Date.now();
     const r = await graph.sendMessage(c, to, message, route);
+    this.timeSend(message, Date.now() - started);
     const tryAccount = !r.ok && route === "page" && (r.error.kind === "permission" || r.error.kind === "token");
     this.logSend(kind, r, tryAccount ? "route" : undefined);
     if (r.ok || !tryAccount) return r;
@@ -1207,6 +1217,16 @@ export class AccountDO extends DurableObject<Env> {
     const now = Date.now();
     if (ev.created_at < now - PRIVATE_REPLY_MAX_AGE) {
       this.finish("events", ev.comment_id, "failed", "Expired: Meta only allows a reply within 7 days.");
+      return "next";
+    }
+    // Instagram said earlier today that it can't find this person (deleted, deactivated or
+    // restricted). Its answer stands: their other comments aren't asked about again. Uses events_person.
+    const notFound = this.sql.exec(
+      `SELECT 1 FROM events WHERE user_id = ? AND status = 'failed' AND updated_at > ? AND detail LIKE '%2534014%' LIMIT 1`,
+      ev.user_id, now - DAY,
+    ).toArray().length > 0;
+    if (notFound) {
+      this.finish("events", ev.comment_id, "skipped", "Instagram said earlier today it can't find this person, so it wasn't asked again.");
       return "next";
     }
     // "Once per person" is decided here, one comment at a time, so a second comment that
@@ -1670,6 +1690,9 @@ export class AccountDO extends DurableObject<Env> {
       paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
       pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
       slow_until: gentle > now ? gentle : null,
+      seconds_meta_takes: Object.fromEntries(
+        [...this.sendTimes].map(([k, t]) => [k, { sends: t.n, average: Math.round(t.ms / t.n / 100) / 10, slowest: Math.round(t.max / 100) / 10 }]),
+      ),
       instagram_usage: (this.loadUsage(), this.usage.at)
         ? { percent: this.usage.percent, detail: this.usage.detail, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now, new_comments_waiting_for_it: this.gaugeFreeAt(now, USAGE_FULL) > now }
         : null,

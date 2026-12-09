@@ -461,6 +461,22 @@ describe("comment to DM", () => {
     expect(backlog.comments.waiting).toBe(1);
   });
 
+  it("once Instagram says it can't find someone, their other comments aren't asked about again", async () => {
+    const { g, cookie } = await setup("1139", RULE, (c) =>
+      c.method === "POST" && c.path.endsWith("/messages")
+        ? { status: 400, body: { error: { code: 100, error_subcode: 2534014, message: "(#100) The requested user cannot be found." } } }
+        : undefined,
+    );
+    await postWebhook(commentHook("1139", { id: "C1", text: "link", from: "U1" }));
+    await drain("1139");
+    await postWebhook(commentHook("1139", { id: "C2", text: "link please", from: "U1" }));
+    await drain("1139");
+    expect(g.sends()).toHaveLength(1);
+    const acts = (await api(cookie, "GET", "/accounts/1139/overview")).data.activity;
+    expect(acts.find((a: any) => a.id === "C1").status).toBe("failed");
+    expect(acts.find((a: any) => a.id === "C2")).toMatchObject({ status: "skipped", detail: expect.stringMatching(/can't find this person/) });
+  });
+
   it("someone who tapped twice while sending was paused gets the link once", async () => {
     const { g, cookie, ruleId } = await setup("1136", { ...RULE, flow: "opener", opener_text: "Want the guide?", opener_button: "Send it" });
     await postWebhook(commentHook("1136", { id: "C1", text: "link", from: "U1" }));
