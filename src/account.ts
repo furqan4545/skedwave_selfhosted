@@ -786,7 +786,8 @@ export class AccountDO extends DurableObject<Env> {
           `INSERT INTO events (comment_id, rule_id, media_id, original_media_id, user_id, username, text, status, detail, next_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(comment_id) DO NOTHING`,
           c.commentId, rule.id, c.mediaId ?? null, c.originalMediaId ?? null, c.fromId, c.fromUsername ?? null, c.text.slice(0, 500),
-          served ? "skipped" : "queued", served ? "Already sent this person this link." : null, now, now, now,
+          // The first DM waits a little (COMMENT_DELAY_SECONDS, 15 s by default) so it doesn't arrive the instant they comment.
+          served ? "skipped" : "queued", served ? "Already sent this person this link." : null, now + limitsFrom(this.env).commentDelayMs, now, now,
         ).rowsWritten > 0;
       if (!inserted) continue; // Meta redelivered a comment we already have
       this.bump(rule.id, "matched");
