@@ -358,6 +358,8 @@ async function api(req: Request, env: Env, url: URL, owner: string): Promise<Res
     case "GET overview":
       await stub.setPublicUrl(url.origin);
       return json(await stub.overview());
+    case "GET backlog":
+      return json(await stub.backlog());
     case "GET media":
       return json(await stub.media(url.searchParams.get("refresh") === "1"));
     // ?draft=1 saves without going live; without it the automation is checked and goes live.

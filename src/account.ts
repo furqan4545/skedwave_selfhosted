@@ -38,7 +38,8 @@ const QUEUE_COUNT_CAP = 100;           // the dashboard says "100+" rather than 
 const DM_BLOCK_FIRST = 30 * MINUTE;    // first pause
 const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up to this
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
-const GENTLE_GAP = 2 * MINUTE;         // at most one first DM per this, while going slowly
+const GENTLE_GAP = MINUTE;             // at most one first DM per this, while going slowly
+const CATCH_UP_AFTER = HOUR;           // a comment older than this when its DM goes out gets the DM only: no public reply, no like
 const COMMENT_REFUSED = "Instagram wouldn't take a DM for this comment. It may have been deleted or hidden, or another tool already answered it.";
 // For a comment a block held back, refused again after DMs worked: about this comment, so it doesn't count towards a new block.
 const COMMENT_STILL_REFUSED = "Instagram still wouldn't take a DM for this comment after DMs worked again. It may have been deleted or hidden, or another tool already answered it.";
@@ -786,6 +787,10 @@ export class AccountDO extends DurableObject<Env> {
       this.setKv("blocked_until", until);
       this.setKv("blocked_reason", reason);
     }
+    // After a restriction, however it ends (waited out, or Resume now), the queue goes out slowly.
+    if ((kind === "blocked" || kind === "dm_block") && until + GENTLE_FOR > this.num("gentle_until")) {
+      this.setKv("gentle_until", until + GENTLE_FOR);
+    }
     console.warn("paused", kind, reason);
   }
 
@@ -1146,8 +1151,14 @@ export class AccountDO extends DurableObject<Env> {
       }
       return this.onFailure("events", ev.comment_id, ev.attempts + 1, rule.id, r.error, 3);
     }
-    const plan = this.publicPlan(rule, Date.now());
-    const like = rule.like_comment ? this.likePlan(c, Date.now()) : null;
+    let plan = this.publicPlan(rule, Date.now());
+    let like = rule.like_comment ? this.likePlan(c, Date.now()) : null;
+    // Catching up on old comments (after a pause): a burst of public replies and likes on
+    // comments from hours ago looks like a bot. The DM is what they asked for.
+    if (ev.created_at < Date.now() - CATCH_UP_AFTER) {
+      if (plan && "text" in plan) plan = { skip: "skipped: the comment was over an hour old when its DM went out" };
+      if (like === "go") like = { skip: "skipped: the comment was over an hour old when its DM went out" };
+    }
     this.markSent(
       ev, rule, r.data.message_id ?? null, usedFallback, usedFallback ? "Sent as plain text (Meta refused the button)." : null,
       plan && "skip" in plan ? plan.skip : null, like && like !== "go" ? like.skip : null,
@@ -1239,6 +1250,17 @@ export class AccountDO extends DurableObject<Env> {
     const now = Date.now();
     if (tap.created_at < now - TAP_MAX_AGE) {
       this.finish("taps", tap.mid, "failed", "Expired: the 24-hour reply window closed.");
+      return "next";
+    }
+    // This person tapped more than once while their link waited (say, during a pause), and
+    // another of those taps already got the link: it answers this tap too, so don't send it
+    // again. A tap made after their link went out still gets a new one. Uses taps_user.
+    const already = this.sql.exec(
+      `SELECT 1 FROM taps WHERE user_id = ? AND rule_id = ? AND status = 'sent' AND mid != ? AND updated_at > ? LIMIT 1`,
+      tap.user_id, tap.rule_id, tap.mid, tap.created_at,
+    ).toArray().length > 0;
+    if (already) {
+      this.finish("taps", tap.mid, "skipped", "Already sent this person the link.");
       return "next";
     }
     const claimed = this.sql.exec(
@@ -1485,6 +1507,49 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /* =============================================================== dashboard */
+
+  /**
+   * Who is still waiting, counted on request only (never on a dashboard poll): comments not
+   * answered yet, how many people that is, how many will be skipped because they already got
+   * that automation's DM, and the link taps still waiting.
+   */
+  async backlog() {
+    this.ready();
+    const now = Date.now();
+    const waiting = `status IN ('queued','sending')`;
+    const c = this.sql.exec<{ n: number; people: number; oldest: number | null; newest: number | null }>(
+      `SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS people, MIN(created_at) AS oldest, MAX(created_at) AS newest FROM events WHERE ${waiting}`,
+    ).one();
+    const served = this.sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM events e WHERE e.${waiting} AND EXISTS (SELECT 1 FROM served s WHERE s.rule_id = e.rule_id AND s.user_id = e.user_id)`,
+    ).one().n;
+    // Distinct person and automation pairs not served yet: the most first DMs the queue can send ("once per person" is on for these).
+    const toSend = this.sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM (SELECT DISTINCT e.user_id, e.rule_id FROM events e WHERE e.${waiting}
+         AND NOT EXISTS (SELECT 1 FROM served s WHERE s.rule_id = e.rule_id AND s.user_id = e.user_id))`,
+    ).one().n;
+    const expiring = this.sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM events WHERE ${waiting} AND created_at < ?`, now - PRIVATE_REPLY_MAX_AGE + DAY,
+    ).one().n;
+    const ruleName = new Map(this.rules().map((r) => [r.id, r.name]));
+    const byRule = this.sql.exec<{ rule_id: number; n: number; people: number }>(
+      `SELECT rule_id, COUNT(*) AS n, COUNT(DISTINCT user_id) AS people FROM events WHERE ${waiting} GROUP BY rule_id ORDER BY n DESC`,
+    ).toArray().map((r) => ({ rule: ruleName.get(r.rule_id) ?? null, comments: r.n, people: r.people }));
+    const t = this.sql.exec<{ n: number; people: number; oldest: number | null }>(
+      `SELECT COUNT(*) AS n, COUNT(DISTINCT user_id || ':' || rule_id) AS people, MIN(created_at) AS oldest FROM taps WHERE ${waiting}`,
+    ).one();
+    const f = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM followups WHERE ${waiting}`).one().n;
+    const gentle = this.num("gentle_until");
+    return {
+      comments: { waiting: c.n, people: c.people, already_sent_before: served, dms_to_send: toSend, expire_within_a_day: expiring, oldest: c.oldest, newest: c.newest, by_automation: byRule },
+      link_taps: { waiting: t.n, people: t.people, oldest: t.oldest, window_closes: t.oldest ? t.oldest + TAP_MAX_AGE : null },
+      followups: { waiting: f },
+      paused_until: this.pausedUntil() > now ? this.pausedUntil() : null,
+      pause_kind: this.pausedUntil() > now ? this.kv("pause_kind") : null,
+      slow_until: gentle > now ? gentle : null,
+      minutes_between_dms: gentle > now ? GENTLE_GAP / MINUTE : null,
+    };
+  }
 
   async overview() {
     this.ready();
@@ -1773,7 +1838,10 @@ export class AccountDO extends DurableObject<Env> {
   async resume() {
     this.ready();
     const now = Date.now();
-    // The owner's explicit call: this ends a restriction pause too.
+    // The owner's explicit call: this ends a restriction pause too. The queue built up during
+    // it still goes out slowly, so ending it early can't turn into a burst of DMs.
+    const restricted = ["blocked", "dm_block"].includes(this.kv("pause_kind") ?? "") || this.num("blocked_until") > now || this.inDmBlock();
+    if (restricted) this.setKv("gentle_until", Math.max(this.num("gentle_until"), now + GENTLE_FOR));
     this.clearPause();
     this.setKv("blocked_until", null);
     this.setKv("blocked_reason", null);

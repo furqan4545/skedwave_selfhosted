@@ -263,10 +263,12 @@ describe("comment to DM", () => {
         : undefined,
     );
     const stub = stubFor("1131");
+    // The pause has passed: and so has the gap between DMs that slow mode keeps.
     const endPause = () =>
       runInDurableObject(stub, (o: any, state: DurableObjectState) => {
         state.storage.sql.exec(`DELETE FROM kv WHERE key IN ('paused_until', 'pause_kind', 'pause_reason')`);
         state.storage.sql.exec(`UPDATE events SET next_at = 0 WHERE status = 'queued'`);
+        state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 31 * 60000`);
         o.slotFreeAt = 0;
       });
     const kv = (key: string) =>
@@ -307,9 +309,9 @@ describe("comment to DM", () => {
     expect(await kv("dm_block_ms")).toBeNull();
     expect(Number(await kv("gentle_until"))).toBeGreaterThan(Date.now() + 23 * 3600_000);
 
-    // Two minutes later the next one goes.
+    // Three minutes later the next one goes.
     await runInDurableObject(stub, (o: any, state: DurableObjectState) => {
-      state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 3 * 60000`);
+      state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 4 * 60000`);
       o.slotFreeAt = 0;
     });
     await drain("1131");
@@ -384,7 +386,7 @@ describe("comment to DM", () => {
 
     // The held-back comments come up one by one and just fail: no new block.
     for (let i = 0; i < 4; i++) {
-      await later(3 * 60_000);
+      await later(4 * 60_000);
       await drain("1134");
     }
     ov = (await api(cookie, "GET", "/accounts/1134/overview")).data;
@@ -393,6 +395,59 @@ describe("comment to DM", () => {
     expect(bs.map((a: any) => a.status)).toEqual(["failed", "failed", "failed"]);
     expect(bs.every((a: any) => /still wouldn't take/.test(a.detail))).toBe(true);
     expect(g.sends().length).toBeLessThan(12);
+  });
+
+  it("catching up after a pause: old comments get the DM, but no public reply or like, and go out slowly", async () => {
+    let blocked = true;
+    const { g, cookie } = await setup("1135", { ...RULE, like_comment: true }, (c) =>
+      blocked && c.method === "POST" && c.path.endsWith("/messages") ? { status: 400, body: { error: { code: 368, message: "Temporarily blocked for policies violations" } } } : undefined,
+    );
+    for (const id of ["C1", "C2"]) await postWebhook(commentHook("1135", { id, text: "link", from: `U-${id}` }));
+    await drain("1135");
+    let ov = (await api(cookie, "GET", "/accounts/1135/overview")).data;
+    expect(ov.status.pause_kind).toBe("blocked");
+    // Hours later the owner resumes: the comments are old now.
+    blocked = false;
+    await runInDurableObject(stubFor("1135"), (o: any, state: DurableObjectState) => {
+      state.storage.sql.exec(`UPDATE events SET created_at = created_at - 3 * 3600000`);
+      state.storage.sql.exec(`UPDATE sends SET created_at = created_at - 3 * 3600000`);
+      o.slotFreeAt = 0;
+    });
+    expect((await api(cookie, "POST", "/accounts/1135/resume")).status).toBe(200);
+    await drain("1135");
+    expect(g.sends()).toHaveLength(2); // the refused try, then one DM: the next waits for the gap
+    expect(g.replies()).toHaveLength(0);
+    const backlog = (await api(cookie, "GET", "/accounts/1135/backlog")).data;
+    expect(backlog.comments).toMatchObject({ waiting: 1, people: 1, dms_to_send: 1, already_sent_before: 0 });
+    expect(backlog.minutes_between_dms).toBe(1);
+    ov = (await api(cookie, "GET", "/accounts/1135/overview")).data;
+    const sent = ov.activity.find((a: any) => a.status === "sent");
+    expect(sent.public_status).toMatch(/^skipped: the comment was over an hour old/);
+    expect(sent.like_status).toMatch(/^skipped: the comment was over an hour old/);
+  });
+
+  it("someone who tapped twice while sending was paused gets the link once", async () => {
+    const { g, cookie, ruleId } = await setup("1136", { ...RULE, flow: "opener", opener_text: "Want the guide?", opener_button: "Send it" });
+    await postWebhook(commentHook("1136", { id: "C1", text: "link", from: "U1" }));
+    await drain("1136");
+    expect(g.sends()).toHaveLength(1);
+    await runInDurableObject(stubFor("1136"), (_o: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec(`INSERT INTO kv (key, value, updated_at) VALUES ('paused_until', ?, 0), ('pause_kind', 'blocked', 0)`, String(Date.now() + 3600_000));
+    });
+    await postWebhook(tapHook("1136", { mid: "P1", from: "U1", payload: `open:${ruleId}` }));
+    // Twenty minutes later they tap again: both taps wait while sending is paused.
+    await runInDurableObject(stubFor("1136"), (_o: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec(`UPDATE taps SET created_at = created_at - 20 * 60000`);
+    });
+    await postWebhook(tapHook("1136", { mid: "P2", from: "U1", payload: `open:${ruleId}` }));
+    await drain("1136");
+    expect(g.sends()).toHaveLength(1);
+    expect((await api(cookie, "POST", "/accounts/1136/resume")).status).toBe(200);
+    await drain("1136");
+    expect(g.sends()).toHaveLength(2);
+    const taps = (await api(cookie, "GET", "/accounts/1136/overview")).data.activity.filter((a: any) => a.kind === "tap");
+    expect(taps.map((a: any) => a.status).sort()).toEqual(["sent", "skipped"]);
+    expect(taps.find((a: any) => a.status === "skipped").detail).toMatch(/Already sent this person the link/);
   });
 
   it("respects the hourly DM budget", async () => {
