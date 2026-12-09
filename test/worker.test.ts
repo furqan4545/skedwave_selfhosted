@@ -435,7 +435,7 @@ describe("comment to DM", () => {
     expect(Number(await kv("catchup_gap_ms"))).toBe(2 * 60_000);
   });
 
-  it("when Meta's usage gauge reads 80% or more, the backlog waits and new comments still go", async () => {
+  it("when Meta's usage gauge reads 70% or more, the backlog waits and new comments still go", async () => {
     let gauge = 50;
     const { g, cookie } = await setup("1138", RULE, (c) =>
       c.method === "POST" && c.path.endsWith("/messages")
@@ -444,11 +444,11 @@ describe("comment to DM", () => {
     );
     await postWebhook(commentHook("1138", { id: "OLD1", text: "link", from: "U1" }));
     await postWebhook(commentHook("1138", { id: "OLD2", text: "link", from: "U2" }));
-    // Both are hours old by now. The first DM reads the gauge at 85%.
+    // Both are hours old by now. The first DM reads the gauge at 75%.
     await runInDurableObject(stubFor("1138"), (_o: unknown, state: DurableObjectState) => {
       state.storage.sql.exec(`UPDATE events SET created_at = created_at - 3 * 3600000`);
     });
-    gauge = 85;
+    gauge = 75;
     await drain("1138");
     expect(g.sends()).toHaveLength(1);
     // A new comment doesn't wait for the gauge.
@@ -457,7 +457,7 @@ describe("comment to DM", () => {
     expect(g.sends()).toHaveLength(2);
     expect(g.sends()[1].body.recipient).toEqual({ comment_id: "NEW" });
     const backlog = (await api(cookie, "GET", "/accounts/1138/backlog")).data;
-    expect(backlog.instagram_usage).toMatchObject({ percent: 85, backlog_waiting_for_it: true });
+    expect(backlog.instagram_usage).toMatchObject({ percent: 75, backlog_waiting_for_it: true, new_comments_waiting_for_it: false });
     expect(backlog.comments.waiting).toBe(1);
   });
 
