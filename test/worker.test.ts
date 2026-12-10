@@ -409,7 +409,7 @@ describe("comment to DM", () => {
     expect(g.replies()).toHaveLength(0);
     const backlog = (await api(cookie, "GET", "/accounts/1135/backlog")).data;
     expect(backlog.comments).toMatchObject({ waiting: 1, people: 1, dms_to_send: 1, already_sent_before: 0 });
-    expect(backlog.minutes_between_dms).toBe(1);
+    expect(backlog.seconds_between_dms).toBe(30);
     ov = (await api(cookie, "GET", "/accounts/1135/overview")).data;
     const sent = ov.activity.find((a: any) => a.status === "sent");
     expect(sent.public_status).toMatch(/^skipped: the comment was over an hour old/);
@@ -432,7 +432,7 @@ describe("comment to DM", () => {
     await postWebhook(commentHook("1137", { id: "C1", text: "link", from: "U1" }));
     await drain("1137");
     expect((await api(cookie, "GET", "/accounts/1137/overview")).data.status.pause_kind).toBe("throttle");
-    expect(Number(await kv("catchup_gap_ms"))).toBe(2 * 60_000);
+    expect(Number(await kv("catchup_gap_ms"))).toBe(60_000);
   });
 
   it("when Meta's usage gauge reads 70% or more, the backlog waits and new comments still go", async () => {

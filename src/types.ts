@@ -16,7 +16,7 @@ export interface Env {
   META_APP_ID?: string;       // Lets the health check confirm *this* app is the one subscribed.
   GRAPH_VERSION?: string;     // e.g. v27.0
   COMMENT_DELAY_SECONDS?: string; // How long after a comment its first DM goes out (default 15), so the reply doesn't look instant. 0 sends at once.
-  DM_MIN_GAP_SECONDS?: string; // Two first DMs are this to twice this apart (default 5, so 5 to 10 s), so a queue never goes out in one burst. 0 turns it off.
+  DM_MIN_GAP_SECONDS?: string; // Seconds between any two messages (first DMs, tap links, follow-ups). Default 20, so a queue never goes out in one burst. 0 turns it off.
   DM_PER_HOUR?: string;       // First DMs (private replies) per hour, per account. Meta allows 750. Tap links don't count.
   PUBLIC_REPLIES_PER_HOUR?: string;
   PUBLIC_REPLIES_PER_DAY?: string;
@@ -136,7 +136,7 @@ export function limitsFrom(env: Env): Limits {
     publicPerDay: n(env.PUBLIC_REPLIES_PER_DAY, 100),
     likesPerHour: n(env.LIKES_PER_HOUR, 100),
     likesPerDay: n(env.LIKES_PER_DAY, 1000),
-    dmGapMs: (Number.isFinite(Number(env.DM_MIN_GAP_SECONDS)) && env.DM_MIN_GAP_SECONDS !== undefined && env.DM_MIN_GAP_SECONDS !== "" ? Math.max(0, Number(env.DM_MIN_GAP_SECONDS)) : 5) * 1000,
+    dmGapMs: (Number.isFinite(Number(env.DM_MIN_GAP_SECONDS)) && env.DM_MIN_GAP_SECONDS !== undefined && env.DM_MIN_GAP_SECONDS !== "" ? Math.max(0, Number(env.DM_MIN_GAP_SECONDS)) : 20) * 1000,
     commentDelayMs: (env.COMMENT_DELAY_SECONDS !== undefined && env.COMMENT_DELAY_SECONDS !== "" && Number.isFinite(Number(env.COMMENT_DELAY_SECONDS)) ? Math.max(0, Number(env.COMMENT_DELAY_SECONDS)) : 15) * 1000,
   };
 }

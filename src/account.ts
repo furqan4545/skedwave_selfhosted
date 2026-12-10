@@ -38,7 +38,7 @@ const QUEUE_COUNT_CAP = 100;           // the dashboard says "100+" rather than 
 const DM_BLOCK_FIRST = 30 * MINUTE;    // first pause
 const DM_BLOCK_MAX = 2 * HOUR;         // the pause doubles while it lasts, up to this
 const GENTLE_FOR = DAY;                // once DMs work again, go slowly for this long
-const GENTLE_GAP = MINUTE;              // the backlog's gap to start with; doubles each time Meta says slow down
+const GENTLE_GAP = 30_000;              // the backlog's gap to start with (30 s); doubles each time Meta says slow down
 const GENTLE_GAP_MAX = 8 * MINUTE;
 const USAGE_HIGH = 70;                 // Meta's usage gauge (percent of the hourly allowance) at which the backlog, public replies and likes wait
 const USAGE_FULL = 85;                 // ...and new comments too, so the links people tapped for aren't stuck behind a long stop
@@ -279,10 +279,11 @@ export class AccountDO extends DurableObject<Env> {
   private sendCounts = new Map<string, { at: number; n: number }>();
   /** While the hourly budget is full: when its next slot frees. No comment's DM can go out before then (a tap's link can). */
   private slotFreeAt = 0;
-  /** When the last first DM was tried. In memory: after a restart the gap just starts over. */
-  private lastDmAt = 0;
-  /** The gap after that DM: a random 5 to 10 s (DM_MIN_GAP_SECONDS to twice that). */
-  private dmGap = 0;
+  /** When the last message of any kind (first DM, tap link, follow-up) was tried. After a restart it's read back from `sends`. */
+  private lastMsgAt = 0;
+  private gapLoaded = false;
+  /** The gap after that message: DM_MIN_GAP_SECONDS (20 s). */
+  private msgGap = 0;
   /** Meta's latest usage reading. In memory: every answer brings a new one. */
   private usage = { percent: 0, at: 0, detail: "" };
   private usageLoaded = false;
@@ -510,11 +511,25 @@ export class AccountDO extends DurableObject<Env> {
     return this.dmCount.n;
   }
 
+  /** When the next message of any kind may go: DM_MIN_GAP_SECONDS after the last one. */
+  private gapFreeAt(now: number): number {
+    if (!this.gapLoaded) {
+      // After a restart, read the last message's time back, so a restart can't cut the gap short.
+      this.gapLoaded = true;
+      const last = this.sql.exec<{ t: number | null }>(`SELECT MAX(created_at) AS t FROM sends WHERE kind IN ('dm', 'msg')`).one().t ?? 0;
+      if (last > this.lastMsgAt) {
+        this.lastMsgAt = last;
+        this.msgGap = limitsFrom(this.env).dmGapMs;
+      }
+    }
+    return Math.max(now, this.lastMsgAt + this.msgGap);
+  }
+
   /** When the hourly DM budget next has room: now, or when enough of the last hour's sends age out. */
   private budgetFreeAt(now: number): number {
     if (this.slotFreeAt > now) return this.slotFreeAt;
-    // A few seconds between first DMs, so comments that piled up during a pause don't go out at once.
-    const gapFree = this.lastDmAt + this.dmGap;
+    // A gap between messages, so comments that piled up during a pause don't go out at once.
+    const gapFree = this.gapFreeAt(now);
     if (gapFree > now) return gapFree;
     const limit = limitsFrom(this.env).dmPerHour;
     const used = this.dmUsed(now);
@@ -571,8 +586,8 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /**
-   * The backlog's gap. Each time Meta says slow down it doubles (1, 2, 4, 8 min); after an
-   * hour with no complaint it halves again, back to 1 min.
+   * The backlog's gap. Each time Meta says slow down it doubles (30 s, 1, 2, 4, 8 min); after an
+   * hour with no complaint it halves again, back to 30 s.
    */
   private catchUpGap(now: number): number {
     let gap = this.num("catchup_gap_ms") || GENTLE_GAP;
@@ -602,9 +617,9 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /**
-   * When the next send can happen, or null with nothing queued. A tap's link only waits for
-   * a pause: it isn't a first DM, so the hourly limit doesn't hold it back. Comments also
-   * wait for room in the hourly limit.
+   * When the next send can happen, or null with nothing queued. A tap's link waits for a pause
+   * and the gap between messages: it isn't a first DM, so the hourly limit doesn't hold it back.
+   * Comments also wait for room in the hourly limit.
    */
   private nextRun(now: number): number | null {
     const min = (table: Queue) =>
@@ -613,8 +628,8 @@ export class AccountDO extends DurableObject<Env> {
     const followup = min("followups");
     const ev = min("events");
     const times: number[] = [];
-    if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil()));
-    if (followup !== null) times.push(Math.max(followup, now, this.pausedUntil()));
+    if (tap !== null) times.push(Math.max(tap, now, this.pausedUntil(), this.gapFreeAt(now)));
+    if (followup !== null) times.push(Math.max(followup, now, this.pausedUntil(), this.gapFreeAt(now)));
     if (ev !== null) {
       if (this.splitQueue(now)) {
         // Catching up: new comments at the normal pace, the rest on the slow lane. Uses events_waiting_new.
@@ -1020,6 +1035,9 @@ export class AccountDO extends DurableObject<Env> {
    * refusal only said that route is closed.
    */
   private async send(c: GraphCreds, to: graph.Recipient, message: OutMessage, kind: "dm" | "msg") {
+    // Every message, first DM or not, starts the gap before the next one.
+    this.lastMsgAt = Date.now();
+    this.msgGap = limitsFrom(this.env).dmGapMs;
     const route = this.dmRoute(c);
     this.calls++;
     const started = Date.now();
@@ -1267,9 +1285,6 @@ export class AccountDO extends DurableObject<Env> {
     // the subrequest cap give the attempt back, and a manual retry keeps one for an unclear failure.
     const unclearBefore = ev.attempts > 0;
     if (ev.created_at < now - CATCH_UP_AFTER && this.num("gentle_until") > now) this.setKv("catchup_last_at", now);
-    this.lastDmAt = now;
-    const gapBase = limitsFrom(this.env).dmGapMs;
-    this.dmGap = gapBase + Math.random() * gapBase;
     if (rule.flow === "direct") this.armLink(rule);
     const { r, usedFallback, buttonRefused } = await this.sendWithFallback(c, { comment_id: ev.comment_id }, this.firstMessage(rule), "dm", ev.fallback === 1);
     if (buttonRefused) this.sql.exec(`UPDATE events SET fallback = 1 WHERE comment_id = ?`, ev.comment_id);
@@ -1517,6 +1532,8 @@ export class AccountDO extends DurableObject<Env> {
     for (let i = 0; i < MAX_ITEMS_PER_RUN && this.calls + CALLS_PER_ITEM <= SUBREQUESTS_PER_RUN; i++) {
       const t = Date.now();
       // Each pick reads one row from the (status, next_at) index.
+      // Nothing goes until the gap after the last message has passed.
+      if (this.gapFreeAt(t) > t) break;
       const tap = this.sql.exec<TapRow>(`SELECT * FROM taps WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
       const fu = tap ? undefined : this.sql.exec<FollowupRow>(`SELECT * FROM followups WHERE status = 'queued' AND next_at <= ? ORDER BY next_at LIMIT 1`, t).toArray()[0];
       // New comments first, at the normal pace; the backlog from a pause only when its slow lane has room.
@@ -1698,7 +1715,7 @@ export class AccountDO extends DurableObject<Env> {
       instagram_usage: (this.loadUsage(), this.usage.at)
         ? { percent: this.usage.percent, detail: this.usage.detail, at: this.usage.at, backlog_waiting_for_it: this.gaugeFreeAt(now) > now, new_comments_waiting_for_it: this.gaugeFreeAt(now, USAGE_FULL) > now }
         : null,
-      minutes_between_dms: gentle > now ? GENTLE_GAP / MINUTE : null,
+      seconds_between_dms: gentle > now ? this.catchUpGap(now) / 1000 : null,
     };
   }
 
