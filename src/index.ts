@@ -392,6 +392,15 @@ async function api(req: Request, env: Env, url: URL, owner: string): Promise<Res
       const mediaId = typeof body.media_id === "string" && /^[0-9A-Za-z_]{1,64}$/.test(body.media_id) ? body.media_id : null;
       return json(await stub.testMatch(String(body.text ?? ""), mediaId));
     }
+    // { media_id, send, contains? }  Comments on that post you replied to by hand. send: true queues their DMs.
+    case "POST replied": {
+      const body = await readJson(req);
+      const mediaId = typeof body.media_id === "string" && /^[0-9A-Za-z_]{1,64}$/.test(body.media_id) ? body.media_id : null;
+      if (!mediaId) throw new HttpError(400, "Pick a post.");
+      const contains = typeof body.contains === "string" ? body.contains.slice(0, 100) : null;
+      const r = await stub.answerReplied(mediaId, body.send === true, contains);
+      return json(r, r.ok ? 200 : 422);
+    }
     case "POST resubscribe":
       return json(await stub.resubscribe());
     case "POST resume":

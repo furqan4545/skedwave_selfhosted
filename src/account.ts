@@ -29,6 +29,7 @@ const PRIVATE_REPLY_MAX_AGE = 6.5 * DAY; // Meta allows a private reply within 7
 const TAP_MAX_AGE = 23 * HOUR;          // follow-ups must land inside the 24h window
 const STUCK_AFTER = 5 * MINUTE;         // a "sending" row older than this was interrupted
 const MEDIA_CACHE_MS = 10 * MINUTE;     // Graph calls share a small app budget; cache media
+const REPLIED_MAX_PAGES = 20;          // "answer the comments I replied to" reads at most 20 pages of 50 comments
 const HOOKLOG_KEEP = 100;
 const QUIET_KEEP = 30;                 // webhooks that needed no answer, kept in memory while the dashboard isn't open
 const TOUCH_EVERY = MINUTE;            // "last webhook at" style timestamps are written at most this often
@@ -175,6 +176,10 @@ const MIGRATIONS: string[][] = [
     // Finds the new comments in a long queue, so they can go ahead of the backlog from a pause.
     `CREATE INDEX events_waiting_new ON events(status, created_at)`,
   ],
+  [
+    // A comment you had already answered by hand, queued afterwards: it gets the DM only, no public reply.
+    `ALTER TABLE events ADD COLUMN replied INTEGER NOT NULL DEFAULT 0`,
+  ],
 ];
 
 type StatField = "matched" | "dms" | "links" | "clicks" | "failed";
@@ -193,6 +198,7 @@ interface EventRow extends Record<string, SqlStorageValue> {
   comment_id: string; rule_id: number; media_id: string | null; original_media_id: string | null; user_id: string; username: string | null; text: string | null;
   status: string; detail: string | null; attempts: number; next_at: number; dm_mid: string | null; fallback: number;
   public_reply_id: string | null; public_status: string | null; created_at: number; updated_at: number; like_status: string | null;
+  replied: number;
 }
 
 interface TapRow extends Record<string, SqlStorageValue> {
@@ -1299,6 +1305,8 @@ export class AccountDO extends DurableObject<Env> {
     }
     let plan = this.publicPlan(rule, Date.now());
     let like = rule.like_comment ? this.likePlan(c, Date.now()) : null;
+    // You answered this comment yourself before it was queued: a second public reply would repeat you.
+    if (ev.replied && plan && "text" in plan) plan = { skip: "skipped: you had already replied to this comment" };
     // Catching up on old comments (after a pause): a burst of public replies and likes on
     // comments from hours ago looks like a bot. The DM is what they asked for.
     if (ev.created_at < Date.now() - CATCH_UP_AFTER) {
@@ -1987,6 +1995,69 @@ export class AccountDO extends DurableObject<Env> {
     return {
       rule: rule ? { id: rule.id, name: rule.name, flow: rule.flow, pinned: !!rule.media_id, post: rule.media_id ? rule.media_caption || null : null } : null,
     };
+  }
+
+  /**
+   * The comments on one post that you replied to from your own account: people who commented
+   * before its automation went live and got an answer by hand. With send, each one not handled
+   * yet is queued for the post's automation. It gets the DM only, since you've replied in public.
+   * `contains` keeps only the comments where one of your replies includes that text.
+   */
+  async answerReplied(mediaId: string, send: boolean, contains: string | null) {
+    this.ready();
+    const rule = this.rules().find((r) => r.active && (r.media_id === mediaId || r.media_alt_ids.includes(mediaId)));
+    if (!rule) return { ok: false as const, error: "No live automation is set on this post." };
+    const c = await this.creds();
+    if (!c) return { ok: false as const, error: "Not connected." };
+    const igId = this.kv("ig_id");
+    const own = (this.kv("username") ?? "").toLowerCase();
+    const mine = (x: graph.CommentItem) =>
+      (!!x.from?.id && x.from.id === igId) || (!!own && (x.from?.username ?? x.username ?? "").toLowerCase() === own);
+    const needle = contains?.trim().toLowerCase() || null;
+
+    const all: graph.CommentItem[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < REPLIED_MAX_PAGES; page++) {
+      const r = await graph.mediaComments(c, mediaId, after);
+      if (!r.ok) return { ok: false as const, error: r.error.message };
+      all.push(...(r.data.data ?? []));
+      after = r.data.paging?.next ? r.data.paging.cursors?.after : undefined;
+      if (!after) break;
+    }
+
+    const now = Date.now();
+    const out: { id: string; username: string | null; text: string; at: string | null; your_reply: string; state: string }[] = [];
+    let queued = 0;
+    for (const cm of all) {
+      if (mine(cm)) continue;
+      const replies = (cm.replies?.data ?? []).filter(mine);
+      const reply = needle ? replies.find((x) => (x.text ?? "").toLowerCase().includes(needle)) : replies[0];
+      if (!reply) continue;
+      const userId = cm.from?.id ?? null;
+      const at = cm.timestamp ? Date.parse(cm.timestamp) : NaN;
+      const createdAt = Number.isFinite(at) ? Math.min(at, now) : now;
+      const existing = this.sql.exec<{ status: string }>(`SELECT status FROM events WHERE comment_id = ?`, cm.id).toArray()[0];
+      let state: string;
+      if (existing) state = `already handled (${existing.status})`;
+      else if (!userId) state = "skipped: Meta didn't say who wrote it";
+      else if (createdAt < now - PRIVATE_REPLY_MAX_AGE) state = "too old: Meta only allows a DM within 7 days";
+      else if (rule.once_per_user && this.wasServed(rule.id, userId)) state = "already sent this person the link";
+      else state = send ? "queued" : "will send";
+      if (send && state === "queued") {
+        const inserted = this.sql.exec(
+          `INSERT INTO events (comment_id, rule_id, media_id, user_id, username, text, status, detail, next_at, replied, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Queued by hand: you had replied to this comment.', ?, 1, ?, ?) ON CONFLICT(comment_id) DO NOTHING`,
+          cm.id, rule.id, mediaId, userId, cm.from?.username ?? cm.username ?? null, (cm.text ?? "").slice(0, 500), now, createdAt, now,
+        ).rowsWritten > 0;
+        if (inserted) {
+          this.bump(rule.id, "matched");
+          queued++;
+        } else state = "already handled";
+      }
+      out.push({ id: cm.id, username: cm.from?.username ?? cm.username ?? null, text: (cm.text ?? "").slice(0, 200), at: cm.timestamp ?? null, your_reply: (reply.text ?? "").slice(0, 200), state });
+    }
+    if (queued) await this.wake(now);
+    return { ok: true as const, rule: rule.name, comments_read: all.length, more: !!after, queued, comments: out };
   }
 
   async retry(commentId: string) {

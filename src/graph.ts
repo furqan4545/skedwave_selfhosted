@@ -238,6 +238,26 @@ export function commentMedia(c: GraphCreds, commentId: string) {
   return call<{ media?: { id?: string } }>(c, c.token, "GET", commentId, { query: { fields: "media{id}" }, timeoutMs: 5_000 });
 }
 
+export interface CommentItem {
+  id: string;
+  text?: string;
+  timestamp?: string;
+  username?: string;
+  from?: { id?: string; username?: string };
+  replies?: { data?: CommentItem[] };
+}
+
+/** One page of a post's comments, each with its replies. */
+export function mediaComments(c: GraphCreds, mediaId: string, after?: string) {
+  return call<{ data?: CommentItem[]; paging?: { cursors?: { after?: string }; next?: string } }>(c, c.token, "GET", `${mediaId}/comments`, {
+    query: {
+      fields: "id,text,timestamp,username,from,replies.limit(50){id,text,timestamp,username,from}",
+      limit: "50",
+      ...(after ? { after } : {}),
+    },
+  });
+}
+
 export function getProfile(c: GraphCreds) {
   return c.mode === "instagram"
     ? call<{ user_id?: string; username?: string }>(c, c.token, "GET", "me", { query: { fields: "user_id,username" } })

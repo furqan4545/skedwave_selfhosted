@@ -1543,3 +1543,48 @@ describe("plain link, so Instagram shows the page's picture", () => {
     expect(bad.data).toEqual({ image: null, title: null, found: false });
   });
 });
+
+describe("comments you replied to by hand", () => {
+  it("sends the DM to people you answered before the automation went live, and no second public reply", async () => {
+    const now = new Date().toISOString();
+    const { g, cookie } = await setup("1901", { ...RULE, media_id: "M1" }, (c) =>
+      c.method === "GET" && c.path === "/M1/comments"
+        ? {
+            body: {
+              data: [
+                { id: "C1", text: "need this", timestamp: now, from: { id: "U1", username: "ann" }, replies: { data: [{ id: "R1", text: "Sending!", from: { id: "1901", username: "brand" } }] } },
+                { id: "C2", text: "cool", timestamp: now, from: { id: "U2", username: "bob" } },
+                { id: "C3", text: "me too", timestamp: now, from: { id: "U3", username: "cy" }, replies: { data: [{ id: "R3", text: "thanks", from: { id: "U9", username: "other" } }] } },
+                { id: "C4", text: "comment the word", timestamp: now, from: { id: "1901", username: "brand" } },
+              ],
+            },
+          }
+        : undefined,
+    );
+    const look = await api(cookie, "POST", "/accounts/1901/replied", { media_id: "M1" });
+    expect(look.status).toBe(200);
+    expect(look.data).toMatchObject({ ok: true, rule: "Free guide", comments_read: 4, queued: 0 });
+    expect(look.data.comments).toEqual([expect.objectContaining({ id: "C1", username: "ann", your_reply: "Sending!", state: "will send" })]);
+    expect(g.sends()).toHaveLength(0);
+
+    const sent = await api(cookie, "POST", "/accounts/1901/replied", { media_id: "M1", send: true, contains: "sending" });
+    expect(sent.data).toMatchObject({ ok: true, queued: 1 });
+    await drain("1901");
+    expect(g.sends().map((s) => s.body.recipient)).toEqual([{ comment_id: "C1" }]);
+    expect(g.replies()).toHaveLength(0);
+    const ov = (await api(cookie, "GET", "/accounts/1901/overview")).data;
+    expect(ov.activity.find((a: any) => a.id === "C1")).toMatchObject({ status: "sent", public_status: "skipped: you had already replied to this comment" });
+
+    // Asked again: nothing goes out twice.
+    const again = await api(cookie, "POST", "/accounts/1901/replied", { media_id: "M1", send: true });
+    expect(again.data.queued).toBe(0);
+    expect(again.data.comments[0].state).toMatch(/^already handled/);
+  });
+
+  it("refuses a post with no automation on it", async () => {
+    const { cookie } = await setup("1902", { ...RULE, media_id: "M1" });
+    const r = await api(cookie, "POST", "/accounts/1902/replied", { media_id: "M9", send: true });
+    expect(r.status).toBe(422);
+    expect(r.data.error).toMatch(/No live automation/);
+  });
+});
